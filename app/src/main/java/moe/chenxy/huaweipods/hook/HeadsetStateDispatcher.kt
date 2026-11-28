@@ -142,6 +142,7 @@ object HeadsetStateDispatcher : HookContext() {
 
     override fun onCanClose(): Boolean =
         activeRouteProbe.get() == null &&
+        moe.chenxy.huaweipods.backend.EarbudCommunicationCenter.canCloseForHotReload() &&
         moe.chenxy.huaweipods.broadcast.HeadsetLifecycleBinding.canCloseForHotReload() &&
         HuaweiL2capAncController.canCloseForHotReload() &&
             OfficialImageIdentityBridge.canCloseForHotReload()
@@ -212,12 +213,13 @@ object HeadsetStateDispatcher : HookContext() {
         lastRouteProbeStartedAtMs.clear()
         moe.chenxy.huaweipods.backend.EarbudBackendManager.activeBackend.closeForHotReload()
         HuaweiHfpController.closeForHotReload()
+        val commCenterStopped = moe.chenxy.huaweipods.backend.EarbudCommunicationCenter.closeForHotReload()
         val liveAlertStopped = moe.chenxy.huaweipods.broadcast.HeadsetLifecycleBinding.closeForHotReload()
         val rfcommStopped = HuaweiL2capAncController.closeForHotReload()
         HuaweiWearDetectionController.closeForHotReload()
         val imageBridgeStopped = OfficialImageIdentityBridge.closeForHotReload()
-        check(rfcommStopped && imageBridgeStopped && liveAlertStopped) {
-            "Bluetooth hot-reload workers did not stop rfcomm=$rfcommStopped image=$imageBridgeStopped liveAlert=$liveAlertStopped"
+        check(commCenterStopped && rfcommStopped && imageBridgeStopped && liveAlertStopped) {
+            "Bluetooth hot-reload workers did not stop comm=$commCenterStopped rfcomm=$rfcommStopped image=$imageBridgeStopped liveAlert=$liveAlertStopped"
         }
     }
 
@@ -492,7 +494,7 @@ object HeadsetStateDispatcher : HookContext() {
             appRequestReceiver = receiver
             appRequestReceiverContext = context
             appRequestReceiverRegistered = true
-            moe.chenxy.huaweipods.backend.soundcore.SoundcoreBackend.init(context)
+            moe.chenxy.huaweipods.backend.EarbudCommunicationCenter.init(context)
         }
     }
 

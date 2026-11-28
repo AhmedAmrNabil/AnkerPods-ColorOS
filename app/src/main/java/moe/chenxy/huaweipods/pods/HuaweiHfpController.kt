@@ -1,7 +1,5 @@
 package moe.chenxy.huaweipods.pods
 
-import moe.chenxy.huaweipods.broadcast.sendHeadsetAppBroadcast
-
 import android.annotation.SuppressLint
 import android.bluetooth.BluetoothDevice
 import android.content.BroadcastReceiver
@@ -16,6 +14,9 @@ import android.os.Process
 import android.os.SystemClock
 import java.util.UUID
 import moe.chenxy.huaweipods.BuildConfig
+import moe.chenxy.huaweipods.backend.EarbudCommunicationCenter
+import moe.chenxy.huaweipods.backend.EarbudQueryKey
+import moe.chenxy.huaweipods.backend.QueryAcquireStatus
 import moe.chenxy.huaweipods.broadcast.HuaweiPodsBroadcastTrustPolicy
 import moe.chenxy.huaweipods.BottomPopupActivity
 import moe.chenxy.huaweipods.BottomPopupAutoShowPolicy
@@ -33,7 +34,6 @@ import moe.chenxy.huaweipods.utils.miuiStrongToast.data.HuaweiPodsAction
 import moe.chenxy.huaweipods.utils.miuiStrongToast.data.PodParams
 import moe.chenxy.huaweipods.utils.notificationDisplayName
 import moe.chenxy.huaweipods.utils.shouldRefreshBluetoothDisplayName
-import moe.chenxy.huaweipods.utils.miuiStrongToast.data.addHuaweiPodsAction
 import moe.chenxy.huaweipods.utils.miuiStrongToast.data.normalizedEarbudAvailability
 import moe.chenxy.huaweipods.utils.miuiStrongToast.data.sendIdentitySharingBroadcast
 
@@ -83,22 +83,16 @@ object HuaweiHfpController {
     private var currentTransparencySubMode = 0xFF
     private var lastDispatchedAncLevel: Int? = null
     private var connectedBroadcastSent = false
-    private var lastBatteryRequestAt = 0L
-    private var lastAncRequestAt = 0L
-    private var lastGestureStateRequestAt = 0L
-    private var lastEqualizerStateRequestAt = 0L
-    private var lastFreeClip2AudioStateRequestAt = 0L
     private var lastDeviceInfoRequestAt = 0L
-    private var batteryRequestInFlight = false
-    private var ancRequestInFlight = false
     private var pendingAncFallbackState: HuaweiAncState? = null
     private var deviceInfoRequestInFlight = false
-    private var equalizerStateRequestInFlight = false
     private var deviceIdentityPublishInFlight = false
     private var deviceIdentityPublished = false
     private var deviceInfoQueryUnavailableLogged = false
     private var currentDeviceInfoIdentity: HuaweiDeviceInfoIdentity? = null
     private var sessionGeneration = 0L
+    @Volatile
+    private var centralSessionGeneration = 0L
     private var freeClipSessionEpoch = 0L
     private var lowLatencyAutoApplyRequest: LowLatencyAutoApplyRequest? = null
     private var lowLatencyAppliedGeneration: Long? = null
@@ -206,7 +200,14 @@ object HuaweiHfpController {
             runCatching { receiverContext.unregisterReceiver(screenOnReceiver) }
         }
         screenOnReceiverRegistered = false
+        val disconnectingCentralGen = centralSessionGeneration
+        val disconnectingAddr = device?.address
         HuaweiL2capAncController.disconnect(device)
+        EarbudCommunicationCenter.endSession(
+            address = disconnectingAddr,
+            expectedGeneration = disconnectingCentralGen,
+        )
+        centralSessionGeneration = 0L
         context = null
         device = null
         sessionRoute = HuaweiDeviceRoute.UNSUPPORTED
@@ -215,10 +216,7 @@ object HuaweiHfpController {
         currentAnc = HuaweiAncState(NoiseControlMode.UNKNOWN)
         currentDeviceInfoIdentity = null
         connectedBroadcastSent = false
-        batteryRequestInFlight = false
-        ancRequestInFlight = false
         pendingAncFallbackState = null
-        equalizerStateRequestInFlight = false
         deviceInfoRequestInFlight = false
         deviceIdentityPublishInFlight = false
     }
@@ -301,177 +299,184 @@ object HuaweiHfpController {
                 }
                 return
             }
-            when (HuaweiPodsAction.canonical(receivedIntent.action)) {
-                HuaweiPodsAction.ACTION_PODS_UI_INIT,
-                HuaweiPodsAction.ACTION_REFRESH_STATUS -> {
-                    synchronized(sessionStateLock) {
-                        sendConnectionState("connected")
-                        sendConnected(force = true)
-                        currentBattery?.let { sendBattery(it, cached = currentBatteryIsCached) }
-                        // 我的设备 / 模块界面打开时读取耳机实时电量，而不只是重发缓存（受 10 秒限流）。
-                        if (isColorOs) requestPrivateBattery()
-                        if (receivedIntent.getBooleanExtra(
-                                HuaweiPodsAction.EXTRA_RESTORE_NOTIFICATION,
-                                false,
-                            )
-                        ) {
-                            restoreCurrentNotification()
-                        }
-                    }
-                    requestOfficialImageIdentity()
-                    requestPrivateBattery()
-                    scheduleAutoLowLatency()
-                    if (sessionRoute.supportsAnc) {
-                        val requestStarted = requestAncState()
-                        synchronized(sessionStateLock) {
-                            if (!requestStarted || currentAnc.mode.isKnown()) {
-                                sendAnc(currentAnc, cached = currentAncIsCached)
-                            }
-                            if (currentAnc.mode == NoiseControlMode.NOISE_CANCELLATION ||
-                                sessionRoute.supportsAncDirectionDial
-                            ) {
-                                sendAncLevel(currentAncLevel)
-                            }
-                        }
-                    }
-                    if (sessionRoute == HuaweiDeviceRoute.HUAWEI_FREECLIP2) {
-                        requestFreeClip2AudioState()
-                    }
-                    if (sessionRoute == HuaweiDeviceRoute.HUAWEI_FREEBUDS6I) {
-                        requestHuaweiEqualizerState()
-                    }
-                    if (sessionRoute.supportsLowLatencyControl) {
-                        sendLowLatencyState(
-                            LowLatencyPrefs.desiredForHook(
-                                device?.address.orEmpty(),
-                                sessionRoute,
-                            ) ?: false,
+        }
+    }
+
+    internal fun handleCentralCommand(
+        action: String,
+        receivedIntent: Intent,
+        sentFromPackage: String?,
+    ) {
+        when (action) {
+            HuaweiPodsAction.ACTION_PODS_UI_INIT,
+            HuaweiPodsAction.ACTION_REFRESH_STATUS -> {
+                synchronized(sessionStateLock) {
+                    sendConnectionState("connected")
+                    sendConnected(force = true)
+                    currentBattery?.let { sendBattery(it, cached = currentBatteryIsCached) }
+                    // 我的设备 / 模块界面打开时读取耳机实时电量，而不只是重发缓存（受 10 秒限流）。
+                    if (isColorOs) requestPrivateBattery()
+                    if (receivedIntent.getBooleanExtra(
+                            HuaweiPodsAction.EXTRA_RESTORE_NOTIFICATION,
+                            false,
                         )
+                    ) {
+                        restoreCurrentNotification()
                     }
                 }
-                HuaweiPodsAction.ACTION_ANC_SELECT -> {
-                    if (!targetsCurrentSession(receivedIntent, requireAddress = true)) return
-                    if (!receivedIntent.hasExtra("status")) {
-                        Log.w(TAG, "Huawei ANC skipped: missing status")
-                        return
-                    }
-                    val subMode = receivedIntent.getIntExtra("submode", -1).takeIf {
-                        receivedIntent.hasExtra("submode") && it >= 0
-                    }
-                    setAncMode(receivedIntent.getIntExtra("status", NoiseControlMode.UNKNOWN.broadcastStatus), subMode)
-                }
-                HuaweiPodsAction.ACTION_CYCLE_ANC -> {
-                    if (!targetsCurrentSession(receivedIntent, requireAddress = true)) return
-                    val knownMode = currentAnc.mode.takeIf(NoiseControlMode::isKnown) ?: run {
-                        Log.i(TAG, "Huawei ANC cycle deferred until current state is known")
-                        if (!requestAncState(force = true)) {
-                            setAncMode(NoiseControlMode.NOISE_CANCELLATION.broadcastStatus)
+                requestOfficialImageIdentity()
+                requestPrivateBattery()
+                scheduleAutoLowLatency()
+                if (sessionRoute.supportsAnc) {
+                    val requestStarted = requestAncState()
+                    synchronized(sessionStateLock) {
+                        if (!requestStarted || currentAnc.mode.isKnown()) {
+                            sendAnc(currentAnc, cached = currentAncIsCached)
                         }
-                        return
-                    }
-                    val nextMode = nextHuaweiAncMode(sessionRoute, knownMode)
-                    Log.i(TAG, "Huawei ANC cycle current=$knownMode next=$nextMode")
-                    setAncMode(nextMode.broadcastStatus)
-                }
-                HuaweiPodsAction.ACTION_HUAWEI_ANC_LEVEL_SET -> {
-                    if (!targetsCurrentSession(receivedIntent, requireAddress = true)) return
-                    setAncLevel(receivedIntent.getIntExtra("level", currentAncLevel))
-                }
-                HuaweiPodsAction.ACTION_HUAWEI_ANC_REFRESH -> {
-                    if (!targetsCurrentSession(receivedIntent, requireAddress = false)) return
-                    if (sessionRoute.supportsAncStateReadback) {
-                        requestAncState(force = true)
+                        if (currentAnc.mode == NoiseControlMode.NOISE_CANCELLATION ||
+                            sessionRoute.supportsAncDirectionDial
+                        ) {
+                            sendAncLevel(currentAncLevel)
+                        }
                     }
                 }
-                HuaweiPodsAction.ACTION_HUAWEI_LOW_LATENCY_SET -> {
-                    if (!targetsCurrentSession(receivedIntent, requireAddress = true)) return
-                    setLowLatency(receivedIntent)
+                if (sessionRoute == HuaweiDeviceRoute.HUAWEI_FREECLIP2) {
+                    requestFreeClip2AudioState()
                 }
-                HuaweiPodsAction.ACTION_FREECLIP_CONTROL_REQUEST -> {
-                    receivedIntent.setExtrasClassLoader(FreeClipControlHost::class.java.classLoader)
-                    if (!targetsCurrentSession(receivedIntent, requireAddress = true)) return
-                    val currentContext = context ?: return
-                    val currentDevice = device ?: return
-                    val route = sessionRoute
-                    val generation = sessionGeneration
-                    val address = currentDevice.address
-                    FreeClipControlHost.handle(
-                        currentContext, currentDevice, route, receivedIntent, mainHandler,
-                        generation, freeClipSessionEpoch,
-                    ) { isCurrentSession(generation, address, route) }
+                if (sessionRoute == HuaweiDeviceRoute.HUAWEI_FREEBUDS6I) {
+                    requestHuaweiEqualizerState()
                 }
-                HuaweiPodsAction.ACTION_SHARED_CONTROL_REQUEST -> {
-                    if (sentFromPackage != BuildConfig.APPLICATION_ID ||
-                        !targetsCurrentSession(receivedIntent, requireAddress = true)) return
-                    val currentContext = context ?: return
-                    val currentDevice = device ?: return
-                    val route = sessionRoute
-                    val generation = sessionGeneration
-                    val address = currentDevice.address
-                    HuaweiSharedControlHost.handle(
-                        currentContext, currentDevice, route, receivedIntent,
-                        writeLowLatency = { enabled, complete -> setLowLatency(enabled, complete) },
-                        writeLowLatencyVerified = ::setFreeClip2LowLatencyVerified,
-                    ) { isCurrentSession(generation, address, route) }
-                }
-                HuaweiPodsAction.ACTION_HUAWEI_WEAR_DETECTION_SET -> {
-                    if (!targetsCurrentSession(receivedIntent, requireAddress = true)) return
-                    setWearDetection(receivedIntent)
-                }
-                HuaweiPodsAction.ACTION_HUAWEI_WEAR_DETECTION_REFRESH -> {
-                    if (!targetsCurrentSession(receivedIntent, requireAddress = false)) return
-                    requestWearDetectionState()
-                }
-                HuaweiPodsAction.ACTION_HUAWEI_LEGACY_DEBUG_SEND -> {
-                    if (!targetsCurrentSession(receivedIntent, requireAddress = true)) return
-                    if (BuildConfig.DEBUG) sendLegacyDebugHex(receivedIntent.getStringExtra("hex").orEmpty())
-                }
-                HuaweiPodsAction.ACTION_HUAWEI_GESTURE_SET -> {
-                    if (!targetsCurrentSession(receivedIntent, requireAddress = true)) return
-                    setGesture(receivedIntent)
-                }
-                HuaweiPodsAction.ACTION_HUAWEI_GESTURE_REFRESH -> {
-                    if (!targetsCurrentSession(receivedIntent, requireAddress = false)) return
-                    requestGestureState(
-                        requestedAddress = receivedIntent.getStringExtra(HuaweiGestureController.EXTRA_ADDRESS),
-                        force = receivedIntent.getBooleanExtra("force", false),
+                if (sessionRoute.supportsLowLatencyControl) {
+                    sendLowLatencyState(
+                        LowLatencyPrefs.desiredForHook(
+                            device?.address.orEmpty(),
+                            sessionRoute,
+                        ) ?: false,
                     )
                 }
-                HuaweiPodsAction.ACTION_FREECLIP2_AUDIO_SET -> {
-                    if (!targetsCurrentFreeClip2Session(receivedIntent)) return
-                    setFreeClip2Audio(receivedIntent)
+            }
+            HuaweiPodsAction.ACTION_ANC_SELECT -> {
+                if (!targetsCurrentSession(receivedIntent, requireAddress = true)) return
+                if (!receivedIntent.hasExtra("status")) {
+                    Log.w(TAG, "Huawei ANC skipped: missing status")
+                    return
                 }
-                HuaweiPodsAction.ACTION_HUAWEI_SPATIAL_SET,
-                HuaweiPodsAction.ACTION_HUAWEI_SPATIAL_REFRESH -> {
-                    if (!targetsCurrentSession(receivedIntent, requireAddress = true)) return
-                    if (sessionRoute != HuaweiDeviceRoute.HUAWEI_FREEBUDS7) return
-                    handleFreeBuds7Spatial(receivedIntent)
+                val subMode = receivedIntent.getIntExtra("submode", -1).takeIf {
+                    receivedIntent.hasExtra("submode") && it >= 0
                 }
-                HuaweiPodsAction.ACTION_FREECLIP2_AUDIO_REFRESH -> {
-                    if (!targetsCurrentFreeClip2Session(receivedIntent)) return
-                    requestFreeClip2AudioState(
-                        force = receivedIntent.getBooleanExtra("force", false),
-                    )
+                setAncMode(receivedIntent.getIntExtra("status", NoiseControlMode.UNKNOWN.broadcastStatus), subMode)
+            }
+            HuaweiPodsAction.ACTION_CYCLE_ANC -> {
+                if (!targetsCurrentSession(receivedIntent, requireAddress = true)) return
+                val knownMode = currentAnc.mode.takeIf(NoiseControlMode::isKnown) ?: run {
+                    Log.i(TAG, "Huawei ANC cycle deferred until current state is known")
+                    if (!requestAncState(force = true)) {
+                        setAncMode(NoiseControlMode.NOISE_CANCELLATION.broadcastStatus)
+                    }
+                    return
                 }
-                HuaweiPodsAction.ACTION_HUAWEI_EQUALIZER_PRESET_SET -> {
-                    if (!targetsCurrentSession(receivedIntent, requireAddress = true)) return
-                    setHuaweiEqualizerPreset(receivedIntent)
+                val nextMode = nextHuaweiAncMode(sessionRoute, knownMode)
+                Log.i(TAG, "Huawei ANC cycle current=$knownMode next=$nextMode")
+                setAncMode(nextMode.broadcastStatus)
+            }
+            HuaweiPodsAction.ACTION_HUAWEI_ANC_LEVEL_SET -> {
+                if (!targetsCurrentSession(receivedIntent, requireAddress = true)) return
+                setAncLevel(receivedIntent.getIntExtra("level", currentAncLevel))
+            }
+            HuaweiPodsAction.ACTION_HUAWEI_ANC_REFRESH -> {
+                if (!targetsCurrentSession(receivedIntent, requireAddress = false)) return
+                if (sessionRoute.supportsAncStateReadback) {
+                    requestAncState(force = true)
                 }
-                HuaweiPodsAction.ACTION_HUAWEI_EQUALIZER_REFRESH -> {
-                    if (!targetsCurrentSession(receivedIntent, requireAddress = false)) return
-                    requestHuaweiEqualizerState(
-                        force = receivedIntent.getBooleanExtra("force", false),
-                    )
-                }
-                HuaweiPodsAction.ACTION_SMART_AUDIO_FREECLIP2_RESULT -> {
-                    handleSmartAudioFreeClip2Result(receivedIntent, sentFromPackage)
-                }
-                HuaweiPodsAction.ACTION_SMART_AUDIO_FREECLIP2_QUERY_RESULT -> {
-                    handleSmartAudioFreeClip2QueryResult(receivedIntent, sentFromPackage)
-                }
-                HuaweiPodsAction.ACTION_SMART_AUDIO_FREECLIP2_STATE -> {
-                    handleSmartAudioFreeClip2State(receivedIntent, sentFromPackage)
-                }
+            }
+            HuaweiPodsAction.ACTION_HUAWEI_LOW_LATENCY_SET -> {
+                if (!targetsCurrentSession(receivedIntent, requireAddress = true)) return
+                setLowLatency(receivedIntent)
+            }
+            HuaweiPodsAction.ACTION_FREECLIP_CONTROL_REQUEST -> {
+                receivedIntent.setExtrasClassLoader(FreeClipControlHost::class.java.classLoader)
+                if (!targetsCurrentSession(receivedIntent, requireAddress = true)) return
+                val currentContext = context ?: return
+                val currentDevice = device ?: return
+                val route = sessionRoute
+                val generation = sessionGeneration
+                val address = currentDevice.address
+                FreeClipControlHost.handle(
+                    currentContext, currentDevice, route, receivedIntent, mainHandler,
+                    generation, freeClipSessionEpoch,
+                ) { isCurrentSession(generation, address, route) }
+            }
+            HuaweiPodsAction.ACTION_SHARED_CONTROL_REQUEST -> {
+                if (sentFromPackage != BuildConfig.APPLICATION_ID ||
+                    !targetsCurrentSession(receivedIntent, requireAddress = true)) return
+                val currentContext = context ?: return
+                val currentDevice = device ?: return
+                val route = sessionRoute
+                val generation = sessionGeneration
+                val address = currentDevice.address
+                HuaweiSharedControlHost.handle(
+                    currentContext, currentDevice, route, receivedIntent,
+                    writeLowLatency = { enabled, complete -> setLowLatency(enabled, complete) },
+                    writeLowLatencyVerified = ::setFreeClip2LowLatencyVerified,
+                ) { isCurrentSession(generation, address, route) }
+            }
+            HuaweiPodsAction.ACTION_HUAWEI_WEAR_DETECTION_SET -> {
+                if (!targetsCurrentSession(receivedIntent, requireAddress = true)) return
+                setWearDetection(receivedIntent)
+            }
+            HuaweiPodsAction.ACTION_HUAWEI_WEAR_DETECTION_REFRESH -> {
+                if (!targetsCurrentSession(receivedIntent, requireAddress = false)) return
+                requestWearDetectionState()
+            }
+            HuaweiPodsAction.ACTION_HUAWEI_LEGACY_DEBUG_SEND -> {
+                if (!targetsCurrentSession(receivedIntent, requireAddress = true)) return
+                if (BuildConfig.DEBUG) sendLegacyDebugHex(receivedIntent.getStringExtra("hex").orEmpty())
+            }
+            HuaweiPodsAction.ACTION_HUAWEI_GESTURE_SET -> {
+                if (!targetsCurrentSession(receivedIntent, requireAddress = true)) return
+                setGesture(receivedIntent)
+            }
+            HuaweiPodsAction.ACTION_HUAWEI_GESTURE_REFRESH -> {
+                if (!targetsCurrentSession(receivedIntent, requireAddress = false)) return
+                requestGestureState(
+                    requestedAddress = receivedIntent.getStringExtra(HuaweiGestureController.EXTRA_ADDRESS),
+                    force = receivedIntent.getBooleanExtra("force", false),
+                )
+            }
+            HuaweiPodsAction.ACTION_FREECLIP2_AUDIO_SET -> {
+                if (!targetsCurrentFreeClip2Session(receivedIntent)) return
+                setFreeClip2Audio(receivedIntent)
+            }
+            HuaweiPodsAction.ACTION_HUAWEI_SPATIAL_SET,
+            HuaweiPodsAction.ACTION_HUAWEI_SPATIAL_REFRESH -> {
+                if (!targetsCurrentSession(receivedIntent, requireAddress = true)) return
+                if (sessionRoute != HuaweiDeviceRoute.HUAWEI_FREEBUDS7) return
+                handleFreeBuds7Spatial(receivedIntent)
+            }
+            HuaweiPodsAction.ACTION_FREECLIP2_AUDIO_REFRESH -> {
+                if (!targetsCurrentFreeClip2Session(receivedIntent)) return
+                requestFreeClip2AudioState(
+                    force = receivedIntent.getBooleanExtra("force", false),
+                )
+            }
+            HuaweiPodsAction.ACTION_HUAWEI_EQUALIZER_PRESET_SET -> {
+                if (!targetsCurrentSession(receivedIntent, requireAddress = true)) return
+                setHuaweiEqualizerPreset(receivedIntent)
+            }
+            HuaweiPodsAction.ACTION_HUAWEI_EQUALIZER_REFRESH -> {
+                if (!targetsCurrentSession(receivedIntent, requireAddress = false)) return
+                requestHuaweiEqualizerState(
+                    force = receivedIntent.getBooleanExtra("force", false),
+                )
+            }
+            HuaweiPodsAction.ACTION_SMART_AUDIO_FREECLIP2_RESULT -> {
+                handleSmartAudioFreeClip2Result(receivedIntent, sentFromPackage)
+            }
+            HuaweiPodsAction.ACTION_SMART_AUDIO_FREECLIP2_QUERY_RESULT -> {
+                handleSmartAudioFreeClip2QueryResult(receivedIntent, sentFromPackage)
+            }
+            HuaweiPodsAction.ACTION_SMART_AUDIO_FREECLIP2_STATE -> {
+                handleSmartAudioFreeClip2State(receivedIntent, sentFromPackage)
             }
         }
     }
@@ -537,12 +542,18 @@ object HuaweiHfpController {
             moe.chenxy.huaweipods.backend.HuaweiEarbudBackend.updateConnectionState(isConnected = false, isConnecting = false)
             moe.chenxy.huaweipods.backend.HuaweiEarbudBackend.updateBattery(null)
             moe.chenxy.huaweipods.backend.HuaweiEarbudBackend.updateAncMode(NoiseControlMode.UNKNOWN)
+            val disconnectingCentralGen = centralSessionGeneration
             sendAppBroadcast(HuaweiPodsAction.ACTION_PODS_DISCONNECTED) {
                 putExtra("address", device.address)
             }
             sendExternalBroadcast(HuaweiPodsAction.ACTION_PODS_DISCONNECTED) {
                 putExtra("address", device.address)
             }
+            EarbudCommunicationCenter.endSession(
+                address = device.address,
+                expectedGeneration = disconnectingCentralGen,
+            )
+            centralSessionGeneration = 0L
             currentBattery = null
             currentBatteryIsCached = false
             currentInEar = null
@@ -552,17 +563,9 @@ object HuaweiHfpController {
             currentTransparencySubMode = 0xFF
             lastDispatchedAncLevel = null
             connectedBroadcastSent = false
-            lastBatteryRequestAt = 0L
-            lastAncRequestAt = 0L
-            lastGestureStateRequestAt = 0L
-            lastEqualizerStateRequestAt = 0L
-            lastFreeClip2AudioStateRequestAt = 0L
             lastDeviceInfoRequestAt = 0L
-            batteryRequestInFlight = false
-            ancRequestInFlight = false
             pendingAncFallbackState = null
             deviceInfoRequestInFlight = false
-            equalizerStateRequestInFlight = false
             deviceIdentityPublishInFlight = false
             deviceIdentityPublished = false
             deviceInfoQueryUnavailableLogged = false
@@ -1446,15 +1449,8 @@ object HuaweiHfpController {
             currentTransparencySubMode = defaultTransparencySubMode(route)
             lastDispatchedAncLevel = null
             connectedBroadcastSent = false
-            lastBatteryRequestAt = 0L
-            lastAncRequestAt = 0L
-            lastGestureStateRequestAt = 0L
-            lastEqualizerStateRequestAt = 0L
-            lastFreeClip2AudioStateRequestAt = 0L
             lastDeviceInfoRequestAt = 0L
-            batteryRequestInFlight = false
-            ancRequestInFlight = false
-            equalizerStateRequestInFlight = false
+            pendingAncFallbackState = null
             deviceInfoRequestInFlight = false
             deviceIdentityPublishInFlight = false
             deviceIdentityPublished = false
@@ -1473,9 +1469,17 @@ object HuaweiHfpController {
                 "Huawei session switched from=${previousDevice?.address} to=${device.address} route=$route",
             )
         }
-        this.context = context.applicationContext ?: context
+        val appCtx = context.applicationContext ?: context
+        this.context = appCtx
         this.device = device
         sessionRoute = route
+        centralSessionGeneration = EarbudCommunicationCenter.beginSession(
+            context = appCtx,
+            device = device,
+            route = route,
+            vendor = "huawei",
+            bottomPopupSessionId = bottomPopupSessionId,
+        )
         registerReceiver()
         startBackgroundBatteryRefresh()
     }
@@ -1526,14 +1530,20 @@ object HuaweiHfpController {
         val currentContext = context ?: return
         val currentDevice = device ?: return
         if (!sessionRoute.supportsRfcommBattery) return
-        if (batteryRequestInFlight) return
-        val now = SystemClock.elapsedRealtime()
-        if (now - lastBatteryRequestAt < 10_000L) return
-        lastBatteryRequestAt = now
         val requestedAddress = currentDevice.address
         val requestedRoute = sessionRoute
         val requestedGeneration = sessionGeneration
-        batteryRequestInFlight = true
+        val requestedCentralGen = centralSessionGeneration
+        if (EarbudCommunicationCenter.tryAcquireQuery(
+                sessionGeneration = requestedCentralGen,
+                queryKey = EarbudQueryKey.BATTERY,
+                minIntervalMs = 10_000L,
+                force = false,
+                inFlightTimeoutMs = 5_000L,
+            ) != QueryAcquireStatus.ACQUIRED
+        ) {
+            return
+        }
         HuaweiL2capAncController.requestBattery(
             context = currentContext,
             device = currentDevice,
@@ -1563,11 +1573,9 @@ object HuaweiHfpController {
                 }
             },
             onComplete = { success ->
-                if (isCurrentSession(requestedGeneration, requestedAddress, requestedRoute)) {
-                    batteryRequestInFlight = false
-                    if (!success) {
-                        Log.w(TAG, "Huawei RFCOMM battery refresh failed device=$requestedAddress")
-                    }
+                EarbudCommunicationCenter.markQueryCompleted(requestedCentralGen, EarbudQueryKey.BATTERY)
+                if (isCurrentSession(requestedGeneration, requestedAddress, requestedRoute) && !success) {
+                    Log.w(TAG, "Huawei RFCOMM battery refresh failed device=$requestedAddress")
                 }
             }
         )
@@ -1939,7 +1947,7 @@ object HuaweiHfpController {
 
     private fun stopBackgroundBatteryRefresh() {
         backgroundBatteryRefreshActive = false
-        batteryRequestInFlight = false
+        EarbudCommunicationCenter.markQueryCompleted(centralSessionGeneration, EarbudQueryKey.BATTERY)
         mainHandler.removeCallbacks(backgroundBatteryRefreshRunnable)
     }
 
@@ -1998,14 +2006,21 @@ object HuaweiHfpController {
         val currentDevice = device ?: return false
         val requestedRoute = sessionRoute
         if (HuaweiAncPackets.currentStateQuery(requestedRoute) == null) return false
-        if (ancRequestInFlight) {
+        val requestedCentralGen = centralSessionGeneration
+        val acquireStatus = EarbudCommunicationCenter.tryAcquireQuery(
+            sessionGeneration = requestedCentralGen,
+            queryKey = EarbudQueryKey.ANC,
+            minIntervalMs = ANC_REFRESH_MIN_INTERVAL_MS,
+            force = force,
+            inFlightTimeoutMs = 3_000L,
+        )
+        if (acquireStatus == QueryAcquireStatus.DEDUPLICATED) {
             if (fallbackState != null) pendingAncFallbackState = fallbackState
             return true
         }
-        val now = SystemClock.elapsedRealtime()
-        if (!force && now - lastAncRequestAt < ANC_REFRESH_MIN_INTERVAL_MS) return false
-        lastAncRequestAt = now
-        ancRequestInFlight = true
+        if (acquireStatus != QueryAcquireStatus.ACQUIRED) {
+            return false
+        }
         pendingAncFallbackState = fallbackState
         val requestedAddress = currentDevice.address
         val requestedGeneration = sessionGeneration
@@ -2014,8 +2029,8 @@ object HuaweiHfpController {
             currentDevice,
             requestedRoute,
         ) { state ->
+            EarbudCommunicationCenter.markQueryCompleted(requestedCentralGen, EarbudQueryKey.ANC)
             if (!isCurrentSession(requestedGeneration, requestedAddress, requestedRoute)) return@requestAncState
-            ancRequestInFlight = false
             val effectiveFallback = pendingAncFallbackState ?: fallbackState
             pendingAncFallbackState = null
             if (state == null) {
@@ -2060,9 +2075,17 @@ object HuaweiHfpController {
             )
             return
         }
-        val now = SystemClock.elapsedRealtime()
-        if (!force && now - lastGestureStateRequestAt < GESTURE_REFRESH_MIN_INTERVAL_MS) return
-        lastGestureStateRequestAt = now
+        val activeCentralGen = centralSessionGeneration
+        if (EarbudCommunicationCenter.tryAcquireQuery(
+                sessionGeneration = activeCentralGen,
+                queryKey = EarbudQueryKey.GESTURE,
+                minIntervalMs = GESTURE_REFRESH_MIN_INTERVAL_MS,
+                force = force,
+                inFlightTimeoutMs = 3_000L,
+            ) != QueryAcquireStatus.ACQUIRED
+        ) {
+            return
+        }
         val activeAddress = currentDevice.address
         val activeGeneration = sessionGeneration
         HuaweiGestureController.requestGestureState(
@@ -2070,6 +2093,7 @@ object HuaweiHfpController {
             device = currentDevice,
             route = requestedRoute,
         ) { state ->
+            EarbudCommunicationCenter.markQueryCompleted(activeCentralGen, EarbudQueryKey.GESTURE)
             if (!isCurrentSession(activeGeneration, activeAddress, requestedRoute)) {
                 return@requestGestureState
             }
@@ -2217,11 +2241,17 @@ object HuaweiHfpController {
         if (requestedRoute != HuaweiDeviceRoute.HUAWEI_FREEBUDS6I &&
             requestedRoute != HuaweiDeviceRoute.HUAWEI_FREECLIP
         ) return
-        if (equalizerStateRequestInFlight) return
-        val now = SystemClock.elapsedRealtime()
-        if (!force && now - lastEqualizerStateRequestAt < EQUALIZER_REFRESH_MIN_INTERVAL_MS) return
-        lastEqualizerStateRequestAt = now
-        equalizerStateRequestInFlight = true
+        val requestedCentralGen = centralSessionGeneration
+        if (EarbudCommunicationCenter.tryAcquireQuery(
+                sessionGeneration = requestedCentralGen,
+                queryKey = EarbudQueryKey.EQUALIZER,
+                minIntervalMs = EQUALIZER_REFRESH_MIN_INTERVAL_MS,
+                force = force,
+                inFlightTimeoutMs = 3_000L,
+            ) != QueryAcquireStatus.ACQUIRED
+        ) {
+            return
+        }
         val requestedAddress = currentDevice.address
         val requestedGeneration = sessionGeneration
         HuaweiL2capAncController.requestRawPacketOnce(
@@ -2233,21 +2263,16 @@ object HuaweiHfpController {
             responseWindowMs = 1_500L,
             responseComplete = { HuaweiEqualizerCodec.parseState(it) != null },
             onComplete = { success ->
-                if (!success && isCurrentSession(
-                        requestedGeneration,
-                        requestedAddress,
-                        requestedRoute,
-                    )
-                ) {
-                    equalizerStateRequestInFlight = false
+                if (!success) {
+                    EarbudCommunicationCenter.markQueryCompleted(requestedCentralGen, EarbudQueryKey.EQUALIZER)
                 }
             },
         ) { state ->
+            EarbudCommunicationCenter.markQueryCompleted(requestedCentralGen, EarbudQueryKey.EQUALIZER)
             val parsedState = HuaweiEqualizerCodec.parseState(state)
             if (!isCurrentSession(requestedGeneration, requestedAddress, requestedRoute)) {
                 return@requestRawPacketOnce
             }
-            equalizerStateRequestInFlight = false
             if (parsedState == null || !parsedState.supported) {
                 Log.w(TAG, "Huawei equalizer state query returned no verified state device=$requestedAddress")
                 return@requestRawPacketOnce
@@ -2295,17 +2320,24 @@ object HuaweiHfpController {
         val currentDevice = device ?: return
         val requestedRoute = sessionRoute
         if (requestedRoute != HuaweiDeviceRoute.HUAWEI_FREECLIP2) return
-        val now = SystemClock.elapsedRealtime()
         val stableSnapshot = synchronized(sessionStateLock) {
             freeClip2AudioStateTracker.stableRefreshSnapshot()
         }
         if (!pendingOnly) {
             stableSnapshot?.let(::sendFreeClip2AudioState)
         }
-        if (!force && now - lastFreeClip2AudioStateRequestAt < FREECLIP2_AUDIO_REFRESH_MIN_INTERVAL_MS) {
+        val requestedCentralGen = centralSessionGeneration
+        if (EarbudCommunicationCenter.tryAcquireQuery(
+                sessionGeneration = requestedCentralGen,
+                queryKey = EarbudQueryKey.FREECLIP2_AUDIO,
+                minIntervalMs = FREECLIP2_AUDIO_REFRESH_MIN_INTERVAL_MS,
+                force = force,
+                inFlightTimeoutMs = 2_000L,
+            ) != QueryAcquireStatus.ACQUIRED
+        ) {
             return
         }
-        lastFreeClip2AudioStateRequestAt = now
+        EarbudCommunicationCenter.markQueryCompleted(requestedCentralGen, EarbudQueryKey.FREECLIP2_AUDIO)
         val requestedAddress = currentDevice.address
         val requestedGeneration = sessionGeneration
         val pendingUpdate = synchronized(sessionStateLock) {
@@ -2451,31 +2483,6 @@ object HuaweiHfpController {
             addAction(BluetoothDevice.ACTION_BOND_STATE_CHANGED)
             addAction(BluetoothDevice.ACTION_ALIAS_CHANGED)
             addAction(BluetoothDevice.ACTION_NAME_CHANGED)
-            addHuaweiPodsAction(HuaweiPodsAction.ACTION_PODS_UI_INIT)
-            addHuaweiPodsAction(HuaweiPodsAction.ACTION_REFRESH_STATUS)
-            addHuaweiPodsAction(HuaweiPodsAction.ACTION_ANC_SELECT)
-            addHuaweiPodsAction(HuaweiPodsAction.ACTION_CYCLE_ANC)
-            addHuaweiPodsAction(HuaweiPodsAction.ACTION_HUAWEI_ANC_LEVEL_SET)
-            addHuaweiPodsAction(HuaweiPodsAction.ACTION_HUAWEI_ANC_REFRESH)
-            addHuaweiPodsAction(HuaweiPodsAction.ACTION_HUAWEI_LOW_LATENCY_SET)
-            addHuaweiPodsAction(HuaweiPodsAction.ACTION_HUAWEI_WEAR_DETECTION_SET)
-            addHuaweiPodsAction(HuaweiPodsAction.ACTION_HUAWEI_WEAR_DETECTION_REFRESH)
-            if (BuildConfig.DEBUG) {
-                addHuaweiPodsAction(HuaweiPodsAction.ACTION_HUAWEI_LEGACY_DEBUG_SEND)
-            }
-            addHuaweiPodsAction(HuaweiPodsAction.ACTION_HUAWEI_GESTURE_SET)
-            addHuaweiPodsAction(HuaweiPodsAction.ACTION_HUAWEI_GESTURE_REFRESH)
-            addHuaweiPodsAction(HuaweiPodsAction.ACTION_FREECLIP2_AUDIO_SET)
-            addHuaweiPodsAction(HuaweiPodsAction.ACTION_HUAWEI_SPATIAL_SET)
-            addHuaweiPodsAction(HuaweiPodsAction.ACTION_HUAWEI_SPATIAL_REFRESH)
-            addHuaweiPodsAction(HuaweiPodsAction.ACTION_FREECLIP2_AUDIO_REFRESH)
-            addHuaweiPodsAction(HuaweiPodsAction.ACTION_HUAWEI_EQUALIZER_PRESET_SET)
-            addHuaweiPodsAction(HuaweiPodsAction.ACTION_HUAWEI_EQUALIZER_REFRESH)
-            addHuaweiPodsAction(HuaweiPodsAction.ACTION_FREECLIP_CONTROL_REQUEST)
-            addHuaweiPodsAction(HuaweiPodsAction.ACTION_SHARED_CONTROL_REQUEST)
-            addHuaweiPodsAction(HuaweiPodsAction.ACTION_SMART_AUDIO_FREECLIP2_RESULT)
-            addHuaweiPodsAction(HuaweiPodsAction.ACTION_SMART_AUDIO_FREECLIP2_QUERY_RESULT)
-            addHuaweiPodsAction(HuaweiPodsAction.ACTION_SMART_AUDIO_FREECLIP2_STATE)
         }, Context.RECEIVER_EXPORTED)
         receiverRegistered = true
         if (isColorOs && !screenOnReceiverRegistered) {
@@ -2682,61 +2689,28 @@ object HuaweiHfpController {
 
     private fun sendAppBroadcast(action: String, fill: Intent.() -> Unit = {}) {
         val ctx = context ?: return
-        val currentDevice = device
-        Intent(action).apply {
-            putExtra("vendor", "huawei")
-            // 仅用于关联会话，不是启动凭据；发送方仍必须通过广播信任策略认证。
-            putExtra(BottomPopupSessions.EXTRA_SESSION_ID, bottomPopupSessionId)
-            putExtra(HuaweiPodsAction.EXTRA_EVENT_ELAPSED_REALTIME, SystemClock.elapsedRealtime())
-            encodeHuaweiDeviceRouteForBroadcast(sessionRoute)?.let {
-                putExtra(HuaweiPodsAction.EXTRA_DEVICE_ROUTE, it)
-            }
-            currentDevice?.let {
-                putExtra("address", it.address)
-                putExtra("device_name", it.name ?: it.alias ?: "")
-                putExtra(HuaweiPodsAction.EXTRA_DEVICE_DISPLAY_NAME, it.notificationDisplayName())
-            }
-            fill()
-            setPackage(BuildConfig.APPLICATION_ID)
-            addFlags(Intent.FLAG_RECEIVER_FOREGROUND)
-            ctx.sendHeadsetAppBroadcast(this)
-        }
+        EarbudCommunicationCenter.publishAppBroadcast(
+            ctx = ctx,
+            action = action,
+            device = device,
+            route = sessionRoute,
+            vendor = "huawei",
+            sessionId = bottomPopupSessionId,
+            fill = fill,
+        )
     }
 
     private fun sendExternalBroadcast(action: String, fill: Intent.() -> Unit = {}) {
         val ctx = context ?: return
-        val currentDevice = device
-        val targets = buildList {
-            add("com.heytap.mydevices")
-            add("com.oplus.wirelesssettings")
-            // 两个进程都独立持有电量仓库；只向它们投递电量和断连，不扩展控制广播权限。
-            if (HuaweiPodsAction.canonical(action) in setOf(
-                    HuaweiPodsAction.ACTION_PODS_BATTERY_CHANGED,
-                    HuaweiPodsAction.ACTION_PODS_DISCONNECTED,
-                )
-            ) {
-                add("com.android.systemui")
-                add("com.android.settings")
-            }
-        }
-        targets.forEach { targetPackage ->
-            Intent(action).apply {
-                putExtra("vendor", "huawei")
-                putExtra(HuaweiPodsAction.EXTRA_EVENT_ELAPSED_REALTIME, SystemClock.elapsedRealtime())
-                encodeHuaweiDeviceRouteForBroadcast(sessionRoute)?.let {
-                    putExtra(HuaweiPodsAction.EXTRA_DEVICE_ROUTE, it)
-                }
-                currentDevice?.let {
-                    putExtra("address", it.address)
-                    putExtra("device_name", it.name ?: it.alias ?: "")
-                    putExtra(HuaweiPodsAction.EXTRA_DEVICE_DISPLAY_NAME, it.notificationDisplayName())
-                }
-                fill()
-                setPackage(targetPackage)
-                addFlags(Intent.FLAG_RECEIVER_FOREGROUND)
-                ctx.sendIdentitySharingBroadcast(this)
-            }
-        }
+        EarbudCommunicationCenter.publishExternalBroadcast(
+            ctx = ctx,
+            action = action,
+            device = device,
+            route = sessionRoute,
+            vendor = "huawei",
+            includeBluetooth = false,
+            fill = fill,
+        )
     }
 
     private fun Intent.putBatteryExtras(status: BatteryParams) {

@@ -3,11 +3,8 @@ package moe.chenxy.huaweipods.backend.soundcore
 import android.annotation.SuppressLint
 import android.bluetooth.BluetoothDevice
 import android.bluetooth.BluetoothSocket
-import android.content.ComponentName
-import android.content.BroadcastReceiver
 import android.content.Context
 import android.content.Intent
-import android.content.IntentFilter
 import android.os.Bundle
 import android.os.SystemClock
 import android.util.Log
@@ -28,10 +25,14 @@ import moe.chenxy.huaweipods.BottomPopupActivity
 import moe.chenxy.huaweipods.BottomPopupAutoShowPolicy
 import moe.chenxy.huaweipods.BottomPopupSessions
 import moe.chenxy.huaweipods.BuildConfig
+import moe.chenxy.huaweipods.backend.BroadcastAudience
 import moe.chenxy.huaweipods.backend.EarbudBackend
+import moe.chenxy.huaweipods.backend.EarbudCommandCoordinator
+import moe.chenxy.huaweipods.backend.EarbudCommunicationCenter
+import moe.chenxy.huaweipods.backend.EarbudQueryKey
 import moe.chenxy.huaweipods.backend.EarbudState
+import moe.chenxy.huaweipods.backend.QueryAcquireStatus
 import moe.chenxy.huaweipods.broadcast.HuaweiPodsBroadcastTrustPolicy
-import moe.chenxy.huaweipods.broadcast.sendHeadsetAppBroadcast
 import moe.chenxy.huaweipods.config.ConfigManager
 import moe.chenxy.huaweipods.config.LowLatencyPrefs
 import moe.chenxy.huaweipods.hook.ColorOsSystemBatteryBridge
@@ -46,20 +47,12 @@ import moe.chenxy.huaweipods.utils.miuiStrongToast.MiuiStrongToastUtil
 import moe.chenxy.huaweipods.utils.miuiStrongToast.data.BatteryParams
 import moe.chenxy.huaweipods.utils.miuiStrongToast.data.PodParams
 import moe.chenxy.huaweipods.utils.miuiStrongToast.data.HuaweiPodsAction
-import moe.chenxy.huaweipods.utils.miuiStrongToast.data.addHuaweiPodsAction
-import moe.chenxy.huaweipods.utils.miuiStrongToast.data.sendIdentitySharingBroadcast
 import java.io.IOException
 import java.util.UUID
 import java.util.concurrent.atomic.AtomicLong
 
 object SoundcoreBackend : EarbudBackend {
     private const val TAG = "SoundcoreBackend"
-    private val SYSTEM_UI_STATE_ACTIONS = setOf(
-        HuaweiPodsAction.ACTION_PODS_BATTERY_CHANGED,
-        HuaweiPodsAction.ACTION_PODS_DISCONNECTED,
-        HuaweiPodsAction.ACTION_PODS_ANC_CHANGED,
-        HuaweiPodsAction.ACTION_SOUNDCORE_SURROUND_CHANGED,
-    )
 
     private val _state = MutableStateFlow(EarbudState())
     override val state: StateFlow<EarbudState> = _state.asStateFlow()
@@ -85,10 +78,11 @@ object SoundcoreBackend : EarbudBackend {
     private val connectionAttemptRef = AtomicLong(0)
     private val bottomPopupAutoShowPolicy = BottomPopupAutoShowPolicy()
     @Volatile
+    private var centralSessionGeneration: Long = 0L
+    @Volatile
     private var bottomPopupSessionId = ""
     private var backendScope: CoroutineScope? = null
     private var connectionJob: Job? = null
-    private var receiverRegistered = false
 
     @Volatile
     private var hasReceivedStateUpdate: Boolean = false
@@ -109,198 +103,196 @@ object SoundcoreBackend : EarbudBackend {
     @Volatile
     private var awaitingSurroundAck: Boolean = false
 
-    private val controlReceiver = object : BroadcastReceiver() {
-        override fun onReceive(context: Context?, intent: Intent?) {
-            val ctx = context ?: return
-            val receivedIntent = intent ?: return
-            val action = HuaweiPodsAction.canonical(receivedIntent.action)
-            val currentDevice = activeDevice ?: return
+    internal fun handleCentralCommand(
+        action: String,
+        receivedIntent: Intent,
+        sentFromPackage: String?,
+    ) {
+        val currentDevice = activeDevice ?: return
+        val targetAddress = receivedIntent.getStringExtra("address")
+        if (targetAddress != null && !targetAddress.equals(currentDevice.address, ignoreCase = true)) {
+            return
+        }
 
-            val targetAddress = receivedIntent.getStringExtra("address")
-            if (targetAddress != null && !targetAddress.equals(currentDevice.address, ignoreCase = true)) {
-                return
+        when (action) {
+            HuaweiPodsAction.ACTION_ANC_SELECT -> {
+                val status = receivedIntent.getIntExtra("status", NoiseControlMode.UNKNOWN.broadcastStatus)
+                val mode = NoiseControlMode.fromBroadcastStatus(status)
+                val isAdaptive = receivedIntent.getBooleanExtra("is_adaptive", false)
+                val subMode = if (receivedIntent.hasExtra("submode")) {
+                    receivedIntent.getIntExtra("submode", -1).takeIf { it >= 0 }
+                } else if (receivedIntent.hasExtra("level")) {
+                    receivedIntent.getIntExtra("level", -1).takeIf { it >= 0 }
+                } else if (isAdaptive) {
+                    if (activeModel == SoundcoreModel.A3952) 0 else 3
+                } else {
+                    SoundcoreStateManager.cachedManualAncLevel
+                }
+                Log.i(TAG, "Incoming action ACTION_ANC_SELECT: status=$status, mode=$mode, adaptive=$isAdaptive, subMode=$subMode")
+                if (mode != NoiseControlMode.UNKNOWN) {
+                    setAncMode(mode, subMode, isAdaptive)
+                }
             }
-
-            when (action) {
-                HuaweiPodsAction.ACTION_ANC_SELECT -> {
-                    val status = receivedIntent.getIntExtra("status", NoiseControlMode.UNKNOWN.broadcastStatus)
-                    val mode = NoiseControlMode.fromBroadcastStatus(status)
-                    val isAdaptive = receivedIntent.getBooleanExtra("is_adaptive", false)
-                    val subMode = if (receivedIntent.hasExtra("submode")) {
-                        receivedIntent.getIntExtra("submode", -1).takeIf { it >= 0 }
-                    } else if (receivedIntent.hasExtra("level")) {
-                        receivedIntent.getIntExtra("level", -1).takeIf { it >= 0 }
-                    } else if (isAdaptive) {
-                        if (activeModel == SoundcoreModel.A3952) 0 else 3
+            HuaweiPodsAction.ACTION_HUAWEI_ANC_LEVEL_SET -> {
+                val level = receivedIntent.getIntExtra("level", -1).takeIf { it >= 0 } ?: return
+                Log.i(TAG, "Incoming action ACTION_HUAWEI_ANC_LEVEL_SET: level=$level")
+                if (_state.value.ancMode == NoiseControlMode.NOISE_CANCELLATION && !_state.value.isAdaptiveAnc && SoundcoreStateManager.cachedManualAncLevel == level) {
+                    return
+                }
+                setAncMode(NoiseControlMode.NOISE_CANCELLATION, level, false)
+            }
+            HuaweiPodsAction.ACTION_HUAWEI_ANC_REFRESH -> {
+                val currentAnc = _state.value.ancMode
+                if (currentAnc.isKnown()) {
+                    sendAnc(currentAnc)
+                    val effectiveLevel = if (currentAnc == NoiseControlMode.NOISE_CANCELLATION && !_state.value.isAdaptiveAnc) {
+                        _state.value.ancSubMode ?: SoundcoreStateManager.cachedManualAncLevel
                     } else {
                         SoundcoreStateManager.cachedManualAncLevel
                     }
-                    Log.i(TAG, "Incoming action ACTION_ANC_SELECT: status=$status, mode=$mode, adaptive=$isAdaptive, subMode=$subMode")
-                    if (mode != NoiseControlMode.UNKNOWN) {
-                        setAncMode(mode, subMode, isAdaptive)
-                    }
+                    sendAncLevel(effectiveLevel)
                 }
-                HuaweiPodsAction.ACTION_HUAWEI_ANC_LEVEL_SET -> {
-                    val level = receivedIntent.getIntExtra("level", -1).takeIf { it >= 0 } ?: return
-                    Log.i(TAG, "Incoming action ACTION_HUAWEI_ANC_LEVEL_SET: level=$level")
-                    if (_state.value.ancMode == NoiseControlMode.NOISE_CANCELLATION && !_state.value.isAdaptiveAnc && SoundcoreStateManager.cachedManualAncLevel == level) {
-                        return
-                    }
-                    setAncMode(NoiseControlMode.NOISE_CANCELLATION, level, false)
-                }
-                HuaweiPodsAction.ACTION_HUAWEI_ANC_REFRESH -> {
-                    val currentAnc = _state.value.ancMode
-                    if (currentAnc.isKnown()) {
-                        sendAnc(currentAnc)
-                        val effectiveLevel = if (currentAnc == NoiseControlMode.NOISE_CANCELLATION && !_state.value.isAdaptiveAnc) {
-                            _state.value.ancSubMode ?: SoundcoreStateManager.cachedManualAncLevel
-                        } else {
-                            SoundcoreStateManager.cachedManualAncLevel
-                        }
-                        sendAncLevel(effectiveLevel)
-                    }
-                    if (!hasReceivedStateUpdate || !SoundcoreStateManager.isReady) {
-                        sendRequestState()
-                    }
-                }
-                HuaweiPodsAction.ACTION_CYCLE_ANC -> {
-                    cycleAncMode()
-                }
-                HuaweiPodsAction.ACTION_HUAWEI_LOW_LATENCY_SET -> {
-                    val enabled = receivedIntent.getBooleanExtra(HuaweiPodsAction.EXTRA_HUAWEI_LOW_LATENCY_ENABLED, false)
-                    setGamingMode(enabled)
-                }
-                HuaweiPodsAction.ACTION_HUAWEI_WEAR_DETECTION_SET -> {
-                    val enabled = receivedIntent.getBooleanExtra(HuaweiPodsAction.EXTRA_HUAWEI_WEAR_DETECTION_ENABLED, false)
-                    setWearingDetection(enabled)
-                }
-                HuaweiPodsAction.ACTION_HUAWEI_WEAR_DETECTION_REFRESH -> {
-                    val currentWear = SoundcoreStateManager.wearDetection
-                    if (currentWear != null) {
-                        sendWearDetection(currentWear)
-                    } else {
-                        sendRequestState(force = true)
-                    }
-                }
-                HuaweiPodsAction.ACTION_SOUNDCORE_BUTTON_SET -> {
-                    if (!HuaweiPodsBroadcastTrustPolicy.isTrustedAppControlSender(sentFromPackage)) {
-                        Log.w(TAG, "Rejected soundcore button set from untrusted sender")
-                        return
-                    }
-                    val slot = SoundcoreButtonSlot.fromKey(
-                        receivedIntent.getStringExtra(SoundcoreButtonConfiguration.EXTRA_SLOT),
-                    ) ?: return
-                    val action = SoundcoreButtonAction.fromExtra(
-                        receivedIntent.getStringExtra(SoundcoreButtonConfiguration.EXTRA_ACTION),
-                    ) ?: return
-                    setButtonAction(slot, action)
-                }
-                HuaweiPodsAction.ACTION_SOUNDCORE_BUTTON_RESET -> {
-                    if (!HuaweiPodsBroadcastTrustPolicy.isTrustedAppControlSender(sentFromPackage)) {
-                        Log.w(TAG, "Rejected soundcore button reset from untrusted sender")
-                        return
-                    }
-                    resetButtonConfiguration()
-                }
-                HuaweiPodsAction.ACTION_SOUNDCORE_BUTTON_REFRESH -> {
-                    refreshButtonConfiguration()
-                }
-                HuaweiPodsAction.ACTION_SOUNDCORE_LDAC_SET -> {
-                    if (!HuaweiPodsBroadcastTrustPolicy.isTrustedAppControlSender(sentFromPackage)) {
-                        Log.w(TAG, "Rejected soundcore ldac set from untrusted sender")
-                        return
-                    }
-                    val enabled = receivedIntent.getBooleanExtra(HuaweiPodsAction.EXTRA_SOUNDCORE_LDAC_ENABLED, false)
-                    setLdac(enabled)
-                }
-                HuaweiPodsAction.ACTION_SOUNDCORE_LDAC_REFRESH -> {
-                    val currentLdac = SoundcoreStateManager.ldac
-                    if (currentLdac != null) {
-                        sendLdac(currentLdac)
-                    } else if (activeModel == SoundcoreModel.A3947) {
-                        requestLdacState()
-                    } else {
-                        sendRequestState(force = true)
-                    }
-                }
-                HuaweiPodsAction.ACTION_SOUNDCORE_SURROUND_SET -> {
-                    if (!HuaweiPodsBroadcastTrustPolicy.isTrustedAppControlSender(sentFromPackage)) {
-                        Log.w(TAG, "Rejected soundcore surround set from untrusted sender")
-                        return
-                    }
-                    val enabled = receivedIntent.getBooleanExtra(HuaweiPodsAction.EXTRA_SOUNDCORE_SURROUND_ENABLED, false)
-                    setSurroundSound(enabled)
-                }
-                HuaweiPodsAction.ACTION_SOUNDCORE_SURROUND_REFRESH -> {
-                    val currentSurround = SoundcoreStateManager.surroundSound
-                    if (currentSurround != null) {
-                        sendSurroundSound(currentSurround)
-                    } else {
-                        sendRequestState(force = true)
-                    }
-                }
-                HuaweiPodsAction.ACTION_SOUNDCORE_ENVIRONMENT_DETECTION_SET -> {
-                    if (!HuaweiPodsBroadcastTrustPolicy.isTrustedAppControlSender(sentFromPackage)) {
-                        Log.w(TAG, "Rejected soundcore env detection set from untrusted sender")
-                        return
-                    }
-                    val enabled = receivedIntent.getBooleanExtra(HuaweiPodsAction.EXTRA_SOUNDCORE_ENVIRONMENT_DETECTION, false)
-                    setEnvironmentDetection(enabled)
-                }
-                HuaweiPodsAction.ACTION_SOUNDCORE_TRANSPARENCY_MODE_SET -> {
-                    if (!HuaweiPodsBroadcastTrustPolicy.isTrustedAppControlSender(sentFromPackage)) {
-                        Log.w(TAG, "Rejected soundcore transparency mode set from untrusted sender")
-                        return
-                    }
-                    val mode = receivedIntent.getIntExtra(HuaweiPodsAction.EXTRA_SOUNDCORE_TRANSPARENCY_MODE, 0)
-                    setTransparencyMode(mode)
-                }
-                HuaweiPodsAction.ACTION_SOUNDCORE_WIND_NOISE_SET -> {
-                    if (!HuaweiPodsBroadcastTrustPolicy.isTrustedAppControlSender(sentFromPackage)) {
-                        Log.w(TAG, "Rejected soundcore wind noise set from untrusted sender")
-                        return
-                    }
-                    val enabled = receivedIntent.getBooleanExtra(HuaweiPodsAction.EXTRA_SOUNDCORE_WIND_NOISE, true)
-                    setWindNoiseReduction(enabled)
-                }
-                HuaweiPodsAction.ACTION_SOUNDCORE_AUDIO_SETTINGS_REFRESH -> {
-                    if (hasReceivedStateUpdate) {
-                        sendAudioSettings()
-                    } else {
-                        sendRequestState(force = true)
-                    }
-                }
-                HuaweiPodsAction.ACTION_REFRESH_STATUS,
-                HuaweiPodsAction.ACTION_PODS_UI_INIT -> {
-                    Log.i(TAG, "Received $action: refreshing status and polling earbud state (hasState=$hasReceivedStateUpdate, ready=${SoundcoreStateManager.isReady})")
-                    activeDevice?.takeIf { _state.value.isConnected }?.let { dev ->
-                        val name = dev.name ?: dev.alias ?: activeModel.displayName
-                        sendConnectionState("connected")
-                        sendConnectedBroadcast(dev, name)
-                    }
-                    if (SoundcoreStateManager.isReady) {
-                        _state.value.battery?.takeIf { it.left?.isConnected == true || it.right?.isConnected == true }?.let { sendBattery(it) }
-                    }
-                    val currentAnc = _state.value.ancMode
-                    if (currentAnc.isKnown()) {
-                        sendAnc(currentAnc)
-                        val effectiveLevel = if (currentAnc == NoiseControlMode.NOISE_CANCELLATION && !_state.value.isAdaptiveAnc) {
-                            _state.value.ancSubMode ?: SoundcoreStateManager.cachedManualAncLevel
-                        } else {
-                            SoundcoreStateManager.cachedManualAncLevel
-                        }
-                        sendAncLevel(effectiveLevel)
-                    }
-                    if (hasReceivedStateUpdate) {
-                        sendAudioSettings()
-                    }
-                    SoundcoreStateManager.gamingMode?.let { sendLowLatency(it) }
-                    SoundcoreStateManager.wearDetection?.let { sendWearDetection(it) }
-                    SoundcoreStateManager.buttonConfig?.let { sendButtonConfiguration(it) }
-                    SoundcoreStateManager.surroundSound?.let { sendSurroundSound(it) }
-                    SoundcoreStateManager.ldac?.let { sendLdac(it) }
+                if (!hasReceivedStateUpdate || !SoundcoreStateManager.isReady) {
                     sendRequestState()
                 }
+            }
+            HuaweiPodsAction.ACTION_CYCLE_ANC -> {
+                cycleAncMode()
+            }
+            HuaweiPodsAction.ACTION_HUAWEI_LOW_LATENCY_SET -> {
+                val enabled = receivedIntent.getBooleanExtra(HuaweiPodsAction.EXTRA_HUAWEI_LOW_LATENCY_ENABLED, false)
+                setGamingMode(enabled)
+            }
+            HuaweiPodsAction.ACTION_HUAWEI_WEAR_DETECTION_SET -> {
+                val enabled = receivedIntent.getBooleanExtra(HuaweiPodsAction.EXTRA_HUAWEI_WEAR_DETECTION_ENABLED, false)
+                setWearingDetection(enabled)
+            }
+            HuaweiPodsAction.ACTION_HUAWEI_WEAR_DETECTION_REFRESH -> {
+                val currentWear = SoundcoreStateManager.wearDetection
+                if (currentWear != null) {
+                    sendWearDetection(currentWear)
+                } else {
+                    sendRequestState(force = true)
+                }
+            }
+            HuaweiPodsAction.ACTION_SOUNDCORE_BUTTON_SET -> {
+                if (!HuaweiPodsBroadcastTrustPolicy.isTrustedAppControlSender(sentFromPackage)) {
+                    Log.w(TAG, "Rejected soundcore button set from untrusted sender")
+                    return
+                }
+                val slot = SoundcoreButtonSlot.fromKey(
+                    receivedIntent.getStringExtra(SoundcoreButtonConfiguration.EXTRA_SLOT),
+                ) ?: return
+                val buttonAction = SoundcoreButtonAction.fromExtra(
+                    receivedIntent.getStringExtra(SoundcoreButtonConfiguration.EXTRA_ACTION),
+                ) ?: return
+                setButtonAction(slot, buttonAction)
+            }
+            HuaweiPodsAction.ACTION_SOUNDCORE_BUTTON_RESET -> {
+                if (!HuaweiPodsBroadcastTrustPolicy.isTrustedAppControlSender(sentFromPackage)) {
+                    Log.w(TAG, "Rejected soundcore button reset from untrusted sender")
+                    return
+                }
+                resetButtonConfiguration()
+            }
+            HuaweiPodsAction.ACTION_SOUNDCORE_BUTTON_REFRESH -> {
+                refreshButtonConfiguration()
+            }
+            HuaweiPodsAction.ACTION_SOUNDCORE_LDAC_SET -> {
+                if (!HuaweiPodsBroadcastTrustPolicy.isTrustedAppControlSender(sentFromPackage)) {
+                    Log.w(TAG, "Rejected soundcore ldac set from untrusted sender")
+                    return
+                }
+                val enabled = receivedIntent.getBooleanExtra(HuaweiPodsAction.EXTRA_SOUNDCORE_LDAC_ENABLED, false)
+                setLdac(enabled)
+            }
+            HuaweiPodsAction.ACTION_SOUNDCORE_LDAC_REFRESH -> {
+                val currentLdac = SoundcoreStateManager.ldac
+                if (currentLdac != null) {
+                    sendLdac(currentLdac)
+                } else if (activeModel == SoundcoreModel.A3947) {
+                    requestLdacState()
+                } else {
+                    sendRequestState(force = true)
+                }
+            }
+            HuaweiPodsAction.ACTION_SOUNDCORE_SURROUND_SET -> {
+                if (!HuaweiPodsBroadcastTrustPolicy.isTrustedAppControlSender(sentFromPackage)) {
+                    Log.w(TAG, "Rejected soundcore surround set from untrusted sender")
+                    return
+                }
+                val enabled = receivedIntent.getBooleanExtra(HuaweiPodsAction.EXTRA_SOUNDCORE_SURROUND_ENABLED, false)
+                setSurroundSound(enabled)
+            }
+            HuaweiPodsAction.ACTION_SOUNDCORE_SURROUND_REFRESH -> {
+                val currentSurround = SoundcoreStateManager.surroundSound
+                if (currentSurround != null) {
+                    sendSurroundSound(currentSurround)
+                } else {
+                    sendRequestState(force = true)
+                }
+            }
+            HuaweiPodsAction.ACTION_SOUNDCORE_ENVIRONMENT_DETECTION_SET -> {
+                if (!HuaweiPodsBroadcastTrustPolicy.isTrustedAppControlSender(sentFromPackage)) {
+                    Log.w(TAG, "Rejected soundcore env detection set from untrusted sender")
+                    return
+                }
+                val enabled = receivedIntent.getBooleanExtra(HuaweiPodsAction.EXTRA_SOUNDCORE_ENVIRONMENT_DETECTION, false)
+                setEnvironmentDetection(enabled)
+            }
+            HuaweiPodsAction.ACTION_SOUNDCORE_TRANSPARENCY_MODE_SET -> {
+                if (!HuaweiPodsBroadcastTrustPolicy.isTrustedAppControlSender(sentFromPackage)) {
+                    Log.w(TAG, "Rejected soundcore transparency mode set from untrusted sender")
+                    return
+                }
+                val mode = receivedIntent.getIntExtra(HuaweiPodsAction.EXTRA_SOUNDCORE_TRANSPARENCY_MODE, 0)
+                setTransparencyMode(mode)
+            }
+            HuaweiPodsAction.ACTION_SOUNDCORE_WIND_NOISE_SET -> {
+                if (!HuaweiPodsBroadcastTrustPolicy.isTrustedAppControlSender(sentFromPackage)) {
+                    Log.w(TAG, "Rejected soundcore wind noise set from untrusted sender")
+                    return
+                }
+                val enabled = receivedIntent.getBooleanExtra(HuaweiPodsAction.EXTRA_SOUNDCORE_WIND_NOISE, true)
+                setWindNoiseReduction(enabled)
+            }
+            HuaweiPodsAction.ACTION_SOUNDCORE_AUDIO_SETTINGS_REFRESH -> {
+                if (hasReceivedStateUpdate) {
+                    sendAudioSettings()
+                } else {
+                    sendRequestState(force = true)
+                }
+            }
+            HuaweiPodsAction.ACTION_REFRESH_STATUS,
+            HuaweiPodsAction.ACTION_PODS_UI_INIT -> {
+                Log.i(TAG, "Received $action: refreshing status and polling earbud state (hasState=$hasReceivedStateUpdate, ready=${SoundcoreStateManager.isReady})")
+                activeDevice?.takeIf { _state.value.isConnected }?.let { dev ->
+                    val name = dev.name ?: dev.alias ?: activeModel.displayName
+                    sendConnectionState("connected")
+                    sendConnectedBroadcast(dev, name)
+                }
+                if (SoundcoreStateManager.isReady) {
+                    _state.value.battery?.takeIf { it.left?.isConnected == true || it.right?.isConnected == true }?.let { sendBattery(it) }
+                }
+                val currentAnc = _state.value.ancMode
+                if (currentAnc.isKnown()) {
+                    sendAnc(currentAnc)
+                    val effectiveLevel = if (currentAnc == NoiseControlMode.NOISE_CANCELLATION && !_state.value.isAdaptiveAnc) {
+                        _state.value.ancSubMode ?: SoundcoreStateManager.cachedManualAncLevel
+                    } else {
+                        SoundcoreStateManager.cachedManualAncLevel
+                    }
+                    sendAncLevel(effectiveLevel)
+                }
+                if (hasReceivedStateUpdate) {
+                    sendAudioSettings()
+                }
+                SoundcoreStateManager.gamingMode?.let { sendLowLatency(it) }
+                SoundcoreStateManager.wearDetection?.let { sendWearDetection(it) }
+                SoundcoreStateManager.buttonConfig?.let { sendButtonConfiguration(it) }
+                SoundcoreStateManager.surroundSound?.let { sendSurroundSound(it) }
+                SoundcoreStateManager.ldac?.let { sendLdac(it) }
+                sendRequestState()
             }
         }
     }
@@ -311,7 +303,7 @@ object SoundcoreBackend : EarbudBackend {
 
     fun init(context: Context) {
         appContext = context.applicationContext ?: context
-        registerControlReceiver(context)
+        EarbudCommunicationCenter.init(context)
     }
 
     @SuppressLint("MissingPermission")
@@ -326,6 +318,8 @@ object SoundcoreBackend : EarbudBackend {
         var reuseActiveConnection = false
         val generation: Long
         val attemptId: Long
+        val deviceName = runCatching { device.name ?: device.alias }.getOrNull()
+            ?: resolvedModel.displayName
         synchronized(sessionStateLock) {
             val previousDevice = activeDevice
             val deviceChanged = previousDevice != null &&
@@ -362,11 +356,18 @@ object SoundcoreBackend : EarbudBackend {
                 pendingAncSubMode = null
                 pendingIsAdaptive = null
                 lastSetSoundModesTime = 0L
-                lastRequestStateTime = 0L
                 lastSetSurroundSoundTime = 0L
                 pendingSurroundSound = null
                 awaitingSurroundAck = false
             }
+            centralSessionGeneration = EarbudCommunicationCenter.beginSession(
+                context = context,
+                device = device,
+                route = resolvedRoute,
+                vendor = "soundcore",
+                deviceName = deviceName,
+                bottomPopupSessionId = bottomPopupSessionId,
+            )
         }
 
         moe.chenxy.huaweipods.hook.MiBluetoothToastHook.markConnected(device.address)
@@ -376,11 +377,6 @@ object SoundcoreBackend : EarbudBackend {
         if (!reuseActiveConnection) {
             SoundcoreStateManager.cachedManualAncLevel = savedLevel
         }
-
-        val deviceName = runCatching { device.name ?: device.alias }.getOrNull()
-            ?: resolvedModel.displayName
-
-        registerControlReceiver(context)
 
         if (reuseActiveConnection) {
             Log.i(TAG, "Reusing active Soundcore RFCOMM connection for ${device.address} (gen=$generation, attempt=$attemptId)")
@@ -643,6 +639,7 @@ object SoundcoreBackend : EarbudBackend {
             SoundcorePacket.CMD_STATE_UPDATE -> {
                 val isFirstStateUpdate = !hasReceivedStateUpdate
                 hasReceivedStateUpdate = true
+                EarbudCommunicationCenter.markQueryCompleted(centralSessionGeneration, EarbudQueryKey.FULL_STATE)
 
                 val now = SystemClock.elapsedRealtime()
                 val isPending = (now - lastSetSoundModesTime < 1500L) && pendingAncMode != null
@@ -837,6 +834,7 @@ object SoundcoreBackend : EarbudBackend {
                 }
             }
             SoundcorePacket.CMD_LDAC_STATE_INBOUND -> {
+                EarbudCommunicationCenter.markQueryCompleted(centralSessionGeneration, EarbudQueryKey.LDAC_STATE)
                 if (packet.body.isNotEmpty()) {
                     val ldacEnabled = (packet.body[0].toInt() and 0xFF) == 1
                     SoundcoreStateManager.ldac = ldacEnabled
@@ -856,6 +854,7 @@ object SoundcoreBackend : EarbudBackend {
                 val hexBody = packet.body.joinToString(" ") { "%02X".format(it) }
                 Log.i(TAG, "<<< RECEIVED ACK [SetSurroundSound]: body=[$hexBody]")
                 awaitingSurroundAck = false
+                EarbudCommunicationCenter.clearWriteHoldoff(centralSessionGeneration)
                 backendScope?.launch(Dispatchers.IO) {
                     delay(100L)
                     if (isCurrentAttempt(expectedGeneration, expectedAttempt)) {
@@ -899,15 +898,20 @@ object SoundcoreBackend : EarbudBackend {
             pendingAncSubMode = null
             pendingIsAdaptive = null
             lastSetSoundModesTime = 0L
-            lastRequestStateTime = 0L
             lastSetSurroundSoundTime = 0L
             pendingSurroundSound = null
             awaitingSurroundAck = false
+            val disconnectingCentralGen = centralSessionGeneration
+            centralSessionGeneration = 0L
             SoundcoreStateManager.onDisconnect()
             ColorOsSystemBatteryBridge.clear(context, device)
             MiuiStrongToastUtil.cancelPodsNotificationByMiuiBt(context, device)
             sendConnectionState("disconnected")
             sendDisconnectedBroadcast(device)
+            EarbudCommunicationCenter.endSession(
+                address = device.address,
+                expectedGeneration = disconnectingCentralGen,
+            )
 
             sessionGenerationRef.incrementAndGet()
             bottomPopupSessionId = ""
@@ -975,39 +979,51 @@ object SoundcoreBackend : EarbudBackend {
             environmentDetection = effEnvDetection,
         )
         val hexBytes = packetBytes.joinToString(" ") { "%02X".format(it) }
-        Log.i(TAG, ">>> SENDING CONTROL [SetSoundModes]: mode=$mode, adaptive=$isAdaptive, targetSubMode=$targetSubMode (cachedManual=${SoundcoreStateManager.cachedManualAncLevel}, trans=$effTransparency, wind=$effWindNoise, env=$effEnvDetection) | bytes=[$hexBytes]")
+        val expectedGen = sessionGenerationRef.get()
+        val expectedAttempt = connectionAttemptRef.get()
+        val expectedCentralGen = centralSessionGeneration
         lastSetSoundModesTime = SystemClock.elapsedRealtime()
         pendingAncMode = mode
         pendingIsAdaptive = isAdaptive
         pendingAncSubMode = if (isAdaptive) targetSubMode else SoundcoreStateManager.cachedManualAncLevel
-        val success = sendRawPacket(packetBytes)
-        if (!success) {
-            pendingAncMode = null
-            pendingIsAdaptive = null
-            pendingAncSubMode = null
-            sendAudioSettings(writeSuccess = false)
-            return
-        }
+        EarbudCommunicationCenter.submitWrite(
+            sessionGeneration = expectedCentralGen,
+            coalesceKey = "soundcore:sound_modes",
+            holdoffMs = 350L,
+            onComplete = { success ->
+                if (!isCurrentAttempt(expectedGen, expectedAttempt)) return@submitWrite
+                if (!success) {
+                    pendingAncMode = null
+                    pendingIsAdaptive = null
+                    pendingAncSubMode = null
+                    sendAudioSettings(writeSuccess = false)
+                    return@submitWrite
+                }
 
-        SoundcoreStateManager.ancMode = mode
-        SoundcoreStateManager.ancSubMode = if (isAdaptive) targetSubMode else SoundcoreStateManager.cachedManualAncLevel
-        SoundcoreStateManager.isAdaptiveAnc = isAdaptive
-        _state.update {
-            it.copy(
-                ancMode = mode,
-                ancSubMode = SoundcoreStateManager.ancSubMode ?: SoundcoreStateManager.cachedManualAncLevel,
-                isAdaptiveAnc = isAdaptive,
-            )
-        }
-        sendAnc(mode, isAdaptive)
-        sendAncLevel(SoundcoreStateManager.cachedManualAncLevel)
-        sendAudioSettings(writeSuccess = true)
+                SoundcoreStateManager.ancMode = mode
+                SoundcoreStateManager.ancSubMode = if (isAdaptive) targetSubMode else SoundcoreStateManager.cachedManualAncLevel
+                SoundcoreStateManager.isAdaptiveAnc = isAdaptive
+                _state.update {
+                    it.copy(
+                        ancMode = mode,
+                        ancSubMode = SoundcoreStateManager.ancSubMode ?: SoundcoreStateManager.cachedManualAncLevel,
+                        isAdaptiveAnc = isAdaptive,
+                    )
+                }
+                sendAnc(mode, isAdaptive)
+                sendAncLevel(SoundcoreStateManager.cachedManualAncLevel)
+                sendAudioSettings(writeSuccess = true)
 
-        val currentDevice = activeDevice
-        val currentContext = appContext
-        if (currentDevice != null && currentContext != null && SoundcoreStateManager.isReady) {
-            val effectiveBattery = SoundcoreStateManager.toBatteryParams()
-            MiuiStrongToastUtil.showPodsNotificationByMiuiBt(currentContext, effectiveBattery, currentDevice)
+                val currentDevice = activeDevice
+                val currentContext = appContext
+                if (currentDevice != null && currentContext != null && SoundcoreStateManager.isReady) {
+                    val effectiveBattery = SoundcoreStateManager.toBatteryParams()
+                    MiuiStrongToastUtil.showPodsNotificationByMiuiBt(currentContext, effectiveBattery, currentDevice)
+                }
+            },
+        ) {
+            Log.i(TAG, ">>> SENDING CONTROL [SetSoundModes]: mode=$mode, adaptive=$isAdaptive, targetSubMode=$targetSubMode (cachedManual=${SoundcoreStateManager.cachedManualAncLevel}, trans=$effTransparency, wind=$effWindNoise, env=$effEnvDetection) | bytes=[$hexBytes]")
+            sendRawPacket(packetBytes)
         }
     }
 
@@ -1055,86 +1071,138 @@ object SoundcoreBackend : EarbudBackend {
     fun setSurroundSound(enabled: Boolean) {
         val packet = SoundcorePacket.buildSetSurroundSoundPacket(enabled)
         val hexBytes = packet.joinToString(" ") { "%02X".format(it) }
-        Log.i(TAG, ">>> SENDING CONTROL [SetSurroundSound]: enabled=$enabled ldac=${SoundcoreStateManager.ldac} | bytes=[$hexBytes]")
         val now = SystemClock.elapsedRealtime()
         lastSetSurroundSoundTime = now
         pendingSurroundSound = enabled
         awaitingSurroundAck = true
-        if (lastRequestStateTime < now) {
-            lastRequestStateTime = now
-        }
-        val success = sendRawPacket(packet)
-        if (success) {
-            SoundcoreStateManager.surroundSound = enabled
-            val expectedGen = sessionGenerationRef.get()
-            val expectedAttempt = connectionAttemptRef.get()
-            backendScope?.launch(Dispatchers.IO) {
-                delay(750L)
-                if (isCurrentAttempt(expectedGen, expectedAttempt) &&
-                    awaitingSurroundAck &&
-                    lastSetSurroundSoundTime == now
-                ) {
+        val expectedGen = sessionGenerationRef.get()
+        val expectedAttempt = connectionAttemptRef.get()
+        val expectedCentralGen = centralSessionGeneration
+        EarbudCommunicationCenter.submitWrite(
+            sessionGeneration = expectedCentralGen,
+            coalesceKey = "soundcore:surround",
+            holdoffMs = 750L,
+            onComplete = { success ->
+                if (!isCurrentAttempt(expectedGen, expectedAttempt)) return@submitWrite
+                if (success) {
+                    SoundcoreStateManager.surroundSound = enabled
+                    backendScope?.launch(Dispatchers.IO) {
+                        delay(750L)
+                        if (isCurrentAttempt(expectedGen, expectedAttempt) &&
+                            awaitingSurroundAck &&
+                            lastSetSurroundSoundTime == now
+                        ) {
+                            awaitingSurroundAck = false
+                            sendRequestState(force = true)
+                        }
+                    }
+                } else {
+                    pendingSurroundSound = null
                     awaitingSurroundAck = false
-                    sendRequestState(force = true)
+                    lastSetSurroundSoundTime = 0L
                 }
-            }
-        } else {
-            pendingSurroundSound = null
-            awaitingSurroundAck = false
-            lastSetSurroundSoundTime = 0L
+                sendSurroundSound(SoundcoreStateManager.surroundSound ?: enabled, writeSuccess = success)
+                Log.i(TAG, "Set surround sound (3D audio): enabled=$enabled success=$success")
+            },
+        ) {
+            Log.i(TAG, ">>> SENDING CONTROL [SetSurroundSound]: enabled=$enabled ldac=${SoundcoreStateManager.ldac} | bytes=[$hexBytes]")
+            sendRawPacket(packet)
         }
-        sendSurroundSound(SoundcoreStateManager.surroundSound ?: enabled, writeSuccess = success)
-        Log.i(TAG, "Set surround sound (3D audio): enabled=$enabled success=$success")
     }
 
     fun setLdac(enabled: Boolean) {
         val packet = SoundcorePacket.buildSetLdacPacket(enabled)
         val hexBytes = packet.joinToString(" ") { "%02X".format(it) }
-        Log.i(TAG, ">>> SENDING CONTROL [SetLdac]: enabled=$enabled | bytes=[$hexBytes]")
-        val success = sendRawPacket(packet)
-        if (success) {
-            SoundcoreStateManager.ldac = enabled
+        val expectedGen = sessionGenerationRef.get()
+        val expectedAttempt = connectionAttemptRef.get()
+        val expectedCentralGen = centralSessionGeneration
+        EarbudCommunicationCenter.submitWrite(
+            sessionGeneration = expectedCentralGen,
+            coalesceKey = "soundcore:ldac",
+            holdoffMs = 500L,
+            onComplete = { success ->
+                if (!isCurrentAttempt(expectedGen, expectedAttempt)) return@submitWrite
+                if (success) {
+                    SoundcoreStateManager.ldac = enabled
+                }
+                sendLdac(SoundcoreStateManager.ldac ?: enabled, writeSuccess = success)
+                Log.i(TAG, "Set LDAC: enabled=$enabled success=$success")
+            },
+        ) {
+            Log.i(TAG, ">>> SENDING CONTROL [SetLdac]: enabled=$enabled | bytes=[$hexBytes]")
+            sendRawPacket(packet)
         }
-        sendLdac(SoundcoreStateManager.ldac ?: enabled, writeSuccess = success)
-        Log.i(TAG, "Set LDAC: enabled=$enabled success=$success")
     }
 
-    fun requestLdacState() {
-        val packet = SoundcorePacket.buildRequestLdacStatePacket()
-        Log.i(TAG, ">>> SENDING CONTROL [RequestLdacState]")
-        sendRawPacket(packet)
+    fun requestLdacState(force: Boolean = false) {
+        val expectedCentralGen = centralSessionGeneration
+        val status = EarbudCommunicationCenter.submitQuery(
+            sessionGeneration = expectedCentralGen,
+            queryKey = EarbudQueryKey.LDAC_STATE,
+            minIntervalMs = 1_500L,
+            force = force,
+            inFlightTimeoutMs = 1_500L,
+            onRefetchRequested = { requestLdacState(force = true) },
+        ) {
+            val packet = SoundcorePacket.buildRequestLdacStatePacket()
+            Log.i(TAG, ">>> SENDING CONTROL [RequestLdacState]")
+            if (!sendRawPacket(packet)) {
+                EarbudCommunicationCenter.markQueryCompleted(expectedCentralGen, EarbudQueryKey.LDAC_STATE)
+            }
+        }
+        if (status == QueryAcquireStatus.THROTTLED || status == QueryAcquireStatus.DEDUPLICATED) {
+            Log.d(TAG, "requestLdacState skipped ($status)")
+        }
     }
 
     private fun sendSurroundSound(enabled: Boolean, writeSuccess: Boolean? = null) {
-        val ctx = appContext ?: return
-        val fill: Intent.() -> Unit = {
+        EarbudCommunicationCenter.publishStatus(
+            action = HuaweiPodsAction.ACTION_SOUNDCORE_SURROUND_CHANGED,
+            audience = BroadcastAudience.APP_AND_EXTERNAL,
+            contextOverride = appContext,
+            deviceOverride = activeDevice,
+            routeOverride = activeRoute,
+            vendorOverride = "soundcore",
+            deviceNameOverride = activeDevice?.let { it.name ?: it.alias ?: activeModel.displayName },
+            sessionIdOverride = bottomPopupSessionId,
+        ) {
             putExtra(HuaweiPodsAction.EXTRA_SOUNDCORE_SURROUND_ENABLED, enabled)
             writeSuccess?.let { putExtra(HuaweiPodsAction.EXTRA_SOUNDCORE_SURROUND_WRITE_SUCCESS, it) }
         }
-        sendAppBroadcast(ctx, HuaweiPodsAction.ACTION_SOUNDCORE_SURROUND_CHANGED, fill)
-        sendExternalBroadcast(ctx, HuaweiPodsAction.ACTION_SOUNDCORE_SURROUND_CHANGED, fill)
     }
 
     private fun sendLdac(enabled: Boolean, writeSuccess: Boolean? = null) {
-        val ctx = appContext ?: return
-        val fill: Intent.() -> Unit = {
+        EarbudCommunicationCenter.publishStatus(
+            action = HuaweiPodsAction.ACTION_SOUNDCORE_LDAC_CHANGED,
+            audience = BroadcastAudience.APP_AND_EXTERNAL,
+            contextOverride = appContext,
+            deviceOverride = activeDevice,
+            routeOverride = activeRoute,
+            vendorOverride = "soundcore",
+            deviceNameOverride = activeDevice?.let { it.name ?: it.alias ?: activeModel.displayName },
+            sessionIdOverride = bottomPopupSessionId,
+        ) {
             putExtra(HuaweiPodsAction.EXTRA_SOUNDCORE_LDAC_ENABLED, enabled)
             writeSuccess?.let { putExtra(HuaweiPodsAction.EXTRA_SOUNDCORE_LDAC_WRITE_SUCCESS, it) }
         }
-        sendAppBroadcast(ctx, HuaweiPodsAction.ACTION_SOUNDCORE_LDAC_CHANGED, fill)
-        sendExternalBroadcast(ctx, HuaweiPodsAction.ACTION_SOUNDCORE_LDAC_CHANGED, fill)
     }
 
     private fun sendAudioSettings(writeSuccess: Boolean? = null) {
-        val ctx = appContext ?: return
-        val fill: Intent.() -> Unit = {
+        EarbudCommunicationCenter.publishStatus(
+            action = HuaweiPodsAction.ACTION_SOUNDCORE_AUDIO_SETTINGS_CHANGED,
+            audience = BroadcastAudience.APP_AND_EXTERNAL,
+            contextOverride = appContext,
+            deviceOverride = activeDevice,
+            routeOverride = activeRoute,
+            vendorOverride = "soundcore",
+            deviceNameOverride = activeDevice?.let { it.name ?: it.alias ?: activeModel.displayName },
+            sessionIdOverride = bottomPopupSessionId,
+        ) {
             putExtra(HuaweiPodsAction.EXTRA_SOUNDCORE_TRANSPARENCY_MODE, SoundcoreStateManager.transparencyMode)
             putExtra(HuaweiPodsAction.EXTRA_SOUNDCORE_WIND_NOISE, SoundcoreStateManager.windNoiseReduction)
             putExtra(HuaweiPodsAction.EXTRA_SOUNDCORE_ENVIRONMENT_DETECTION, SoundcoreStateManager.environmentDetection)
             writeSuccess?.let { putExtra(HuaweiPodsAction.EXTRA_SOUNDCORE_AUDIO_WRITE_SUCCESS, it) }
         }
-        sendAppBroadcast(ctx, HuaweiPodsAction.ACTION_SOUNDCORE_AUDIO_SETTINGS_CHANGED, fill)
-        sendExternalBroadcast(ctx, HuaweiPodsAction.ACTION_SOUNDCORE_AUDIO_SETTINGS_CHANGED, fill)
     }
 
     override fun cycleAncMode() {
@@ -1155,51 +1223,93 @@ object SoundcoreBackend : EarbudBackend {
         }
         val packet = SoundcorePacket.buildSetGamingModePacket(enabled)
         val hexBytes = packet.joinToString(" ") { "%02X".format(it) }
-        Log.i(TAG, ">>> SENDING CONTROL [SetGamingMode]: enabled=$enabled | bytes=[$hexBytes]")
-        val success = sendRawPacket(packet)
-        SoundcoreStateManager.gamingMode = enabled
-        sendLowLatency(enabled, writeSuccess = success)
-        activeDevice?.let { dev ->
-            appContext?.let { ctx ->
-                val prefs = ctx.getSharedPreferences(ConfigManager.PREFS_NAME, Context.MODE_PRIVATE)
-                LowLatencyPrefs.setDesired(prefs, null, dev.address, activeRoute, enabled)
-            }
+        val expectedGen = sessionGenerationRef.get()
+        val expectedAttempt = connectionAttemptRef.get()
+        val expectedCentralGen = centralSessionGeneration
+        EarbudCommunicationCenter.submitWrite(
+            sessionGeneration = expectedCentralGen,
+            coalesceKey = "soundcore:gaming",
+            holdoffMs = 300L,
+            onComplete = { success ->
+                if (!isCurrentAttempt(expectedGen, expectedAttempt)) return@submitWrite
+                if (success) {
+                    SoundcoreStateManager.gamingMode = enabled
+                }
+                sendLowLatency(SoundcoreStateManager.gamingMode ?: enabled, writeSuccess = success)
+                if (success) {
+                    activeDevice?.let { dev ->
+                        appContext?.let { ctx ->
+                            val prefs = ctx.getSharedPreferences(ConfigManager.PREFS_NAME, Context.MODE_PRIVATE)
+                            LowLatencyPrefs.setDesired(prefs, null, dev.address, activeRoute, enabled)
+                        }
+                    }
+                }
+                Log.i(TAG, "Set gaming mode (low latency): enabled=$enabled success=$success")
+            },
+        ) {
+            Log.i(TAG, ">>> SENDING CONTROL [SetGamingMode]: enabled=$enabled | bytes=[$hexBytes]")
+            sendRawPacket(packet)
         }
-        Log.i(TAG, "Set gaming mode (low latency): enabled=$enabled success=$success")
     }
 
     fun setWearingDetection(enabled: Boolean) {
         val packet = SoundcorePacket.buildSetWearingDetectionPacket(enabled)
         val hexBytes = packet.joinToString(" ") { "%02X".format(it) }
-        Log.i(TAG, ">>> SENDING CONTROL [SetWearingDetection]: enabled=$enabled | bytes=[$hexBytes]")
-        val success = sendRawPacket(packet)
-        SoundcoreStateManager.wearDetection = enabled
-        sendWearDetection(enabled, writeSuccess = success)
-        Log.i(TAG, "Set wearing detection (auto play/pause): enabled=$enabled success=$success")
+        val expectedGen = sessionGenerationRef.get()
+        val expectedAttempt = connectionAttemptRef.get()
+        val expectedCentralGen = centralSessionGeneration
+        EarbudCommunicationCenter.submitWrite(
+            sessionGeneration = expectedCentralGen,
+            coalesceKey = "soundcore:wear_detection",
+            holdoffMs = 300L,
+            onComplete = { success ->
+                if (!isCurrentAttempt(expectedGen, expectedAttempt)) return@submitWrite
+                if (success) {
+                    SoundcoreStateManager.wearDetection = enabled
+                }
+                sendWearDetection(SoundcoreStateManager.wearDetection ?: enabled, writeSuccess = success)
+                Log.i(TAG, "Set wearing detection (auto play/pause): enabled=$enabled success=$success")
+            },
+        ) {
+            Log.i(TAG, ">>> SENDING CONTROL [SetWearingDetection]: enabled=$enabled | bytes=[$hexBytes]")
+            sendRawPacket(packet)
+        }
     }
 
     private fun sendLowLatency(enabled: Boolean, writeSuccess: Boolean? = null) {
-        val ctx = appContext ?: return
-        val fill: Intent.() -> Unit = {
+        EarbudCommunicationCenter.publishStatus(
+            action = HuaweiPodsAction.ACTION_HUAWEI_LOW_LATENCY_CHANGED,
+            audience = BroadcastAudience.APP_AND_EXTERNAL,
+            contextOverride = appContext,
+            deviceOverride = activeDevice,
+            routeOverride = activeRoute,
+            vendorOverride = "soundcore",
+            deviceNameOverride = activeDevice?.let { it.name ?: it.alias ?: activeModel.displayName },
+            sessionIdOverride = bottomPopupSessionId,
+        ) {
             putExtra(HuaweiPodsAction.EXTRA_HUAWEI_LOW_LATENCY_ENABLED, enabled)
             writeSuccess?.let {
                 putExtra(HuaweiPodsAction.EXTRA_HUAWEI_LOW_LATENCY_WRITE_SUCCESS, it)
             }
         }
-        sendAppBroadcast(ctx, HuaweiPodsAction.ACTION_HUAWEI_LOW_LATENCY_CHANGED, fill)
-        sendExternalBroadcast(ctx, HuaweiPodsAction.ACTION_HUAWEI_LOW_LATENCY_CHANGED, fill)
     }
 
     private fun sendWearDetection(enabled: Boolean, writeSuccess: Boolean? = null) {
-        val ctx = appContext ?: return
-        val fill: Intent.() -> Unit = {
+        EarbudCommunicationCenter.publishStatus(
+            action = HuaweiPodsAction.ACTION_HUAWEI_WEAR_DETECTION_CHANGED,
+            audience = BroadcastAudience.APP_AND_EXTERNAL,
+            contextOverride = appContext,
+            deviceOverride = activeDevice,
+            routeOverride = activeRoute,
+            vendorOverride = "soundcore",
+            deviceNameOverride = activeDevice?.let { it.name ?: it.alias ?: activeModel.displayName },
+            sessionIdOverride = bottomPopupSessionId,
+        ) {
             putExtra(HuaweiPodsAction.EXTRA_HUAWEI_WEAR_DETECTION_ENABLED, enabled)
             writeSuccess?.let {
                 putExtra(HuaweiPodsAction.EXTRA_HUAWEI_WEAR_DETECTION_WRITE_SUCCESS, it)
             }
         }
-        sendAppBroadcast(ctx, HuaweiPodsAction.ACTION_HUAWEI_WEAR_DETECTION_CHANGED, fill)
-        sendExternalBroadcast(ctx, HuaweiPodsAction.ACTION_HUAWEI_WEAR_DETECTION_CHANGED, fill)
     }
 
     fun currentButtonConfiguration(): SoundcoreButtonConfiguration? = SoundcoreStateManager.buttonConfig
@@ -1220,37 +1330,65 @@ object SoundcoreBackend : EarbudBackend {
         }
         val mutation = current.withAction(slot, action) ?: return false
         val packets = SoundcorePacket.buildButtonWritePackets(mutation.writes)
-        var allSucceeded = true
-        packets.forEach { packet ->
-            val hexBytes = packet.joinToString(" ") { "%02X".format(it) }
-            Log.i(TAG, ">>> SENDING CONTROL [SetButton]: slot=${slot.key} action=${action.extraName} | bytes=[$hexBytes]")
-            if (!sendRawPacket(packet)) {
-                allSucceeded = false
+        val expectedGen = sessionGenerationRef.get()
+        val expectedAttempt = connectionAttemptRef.get()
+        val expectedCentralGen = centralSessionGeneration
+        EarbudCommunicationCenter.submitWrite(
+            sessionGeneration = expectedCentralGen,
+            coalesceKey = "soundcore:button:${slot.key}",
+            holdoffMs = 350L,
+            onComplete = { allSucceeded ->
+                if (!isCurrentAttempt(expectedGen, expectedAttempt)) return@submitWrite
+                if (allSucceeded) {
+                    SoundcoreStateManager.buttonConfig = mutation.updatedConfig
+                    _state.update { it.copy(soundcoreButtonConfig = mutation.updatedConfig) }
+                }
+                val snapshot = if (allSucceeded) mutation.updatedConfig else current
+                sendButtonConfiguration(snapshot, writeSuccess = allSucceeded)
+                if (allSucceeded) {
+                    sendRequestState(force = true)
+                }
+            },
+        ) {
+            var allSucceeded = true
+            packets.forEachIndexed { index, packet ->
+                if (index > 0) {
+                    runCatching { Thread.sleep(EarbudCommandCoordinator.DEFAULT_WRITE_SPACING_MS) }
+                }
+                val hexBytes = packet.joinToString(" ") { "%02X".format(it) }
+                Log.i(TAG, ">>> SENDING CONTROL [SetButton]: slot=${slot.key} action=${action.extraName} | bytes=[$hexBytes]")
+                if (!sendRawPacket(packet)) {
+                    allSucceeded = false
+                }
             }
+            allSucceeded
         }
-        if (allSucceeded) {
-            SoundcoreStateManager.buttonConfig = mutation.updatedConfig
-            _state.update { it.copy(soundcoreButtonConfig = mutation.updatedConfig) }
-        }
-        val snapshot = if (allSucceeded) mutation.updatedConfig else current
-        sendButtonConfiguration(snapshot, writeSuccess = allSucceeded)
-        if (allSucceeded) {
-            sendRequestState(force = true)
-        }
-        return allSucceeded
+        return true
     }
 
     fun resetButtonConfiguration(): Boolean {
         val packet = SoundcorePacket.buildResetButtonConfigPacket()
         val hexBytes = packet.joinToString(" ") { "%02X".format(it) }
-        Log.i(TAG, ">>> SENDING CONTROL [ResetButtons]: bytes=[$hexBytes]")
-        val success = sendRawPacket(packet)
-        if (success) {
-            sendRequestState(force = true)
-        } else {
-            SoundcoreStateManager.buttonConfig?.let { sendButtonConfiguration(it, writeSuccess = false) }
+        val expectedGen = sessionGenerationRef.get()
+        val expectedAttempt = connectionAttemptRef.get()
+        val expectedCentralGen = centralSessionGeneration
+        EarbudCommunicationCenter.submitWrite(
+            sessionGeneration = expectedCentralGen,
+            coalesceKey = "soundcore:button_reset",
+            holdoffMs = 450L,
+            onComplete = { success ->
+                if (!isCurrentAttempt(expectedGen, expectedAttempt)) return@submitWrite
+                if (success) {
+                    sendRequestState(force = true)
+                } else {
+                    SoundcoreStateManager.buttonConfig?.let { sendButtonConfiguration(it, writeSuccess = false) }
+                }
+            },
+        ) {
+            Log.i(TAG, ">>> SENDING CONTROL [ResetButtons]: bytes=[$hexBytes]")
+            sendRawPacket(packet)
         }
-        return success
+        return true
     }
 
     fun refreshButtonConfiguration() {
@@ -1266,36 +1404,46 @@ object SoundcoreBackend : EarbudBackend {
         config: SoundcoreButtonConfiguration,
         writeSuccess: Boolean? = null,
     ) {
-        val ctx = appContext ?: return
-        val fill: Intent.() -> Unit = {
+        EarbudCommunicationCenter.publishStatus(
+            action = HuaweiPodsAction.ACTION_SOUNDCORE_BUTTON_CHANGED,
+            audience = BroadcastAudience.APP_AND_EXTERNAL,
+            contextOverride = appContext,
+            deviceOverride = activeDevice,
+            routeOverride = activeRoute,
+            vendorOverride = "soundcore",
+            deviceNameOverride = activeDevice?.let { it.name ?: it.alias ?: activeModel.displayName },
+            sessionIdOverride = bottomPopupSessionId,
+        ) {
             config.writeToIntent(this)
             writeSuccess?.let { putExtra(SoundcoreButtonConfiguration.EXTRA_WRITE_SUCCESS, it) }
         }
-        sendAppBroadcast(ctx, HuaweiPodsAction.ACTION_SOUNDCORE_BUTTON_CHANGED, fill)
-        sendExternalBroadcast(ctx, HuaweiPodsAction.ACTION_SOUNDCORE_BUTTON_CHANGED, fill)
     }
 
-    @Volatile
-    private var lastRequestStateTime = 0L
-
     fun sendRequestState(force: Boolean = false) {
-        val now = SystemClock.elapsedRealtime()
-        val elapsed = if (lastRequestStateTime == 0L) Long.MAX_VALUE else now - lastRequestStateTime
-        if (!SoundcoreSyncPolicy.shouldAllowRequestState(
-                force = force,
-                hasReceivedStateUpdate = hasReceivedStateUpdate,
-                isReady = SoundcoreStateManager.isReady,
-                elapsedSinceLastMs = elapsed,
-            )
-        ) {
-            Log.d(TAG, "sendRequestState throttled (${elapsed}ms; hasState=$hasReceivedStateUpdate, ready=${SoundcoreStateManager.isReady})")
-            return
+        val minInterval = if (!hasReceivedStateUpdate || !SoundcoreStateManager.isReady) {
+            SoundcoreSyncPolicy.INITIAL_REQUEST_COALESCE_MS
+        } else {
+            SoundcoreSyncPolicy.STEADY_REQUEST_COALESCE_MS
         }
-        lastRequestStateTime = now
-        val packetBytes = SoundcorePacket.buildRequestStatePacket()
-        val hexBytes = packetBytes.joinToString(" ") { "%02X".format(it) }
-        Log.i(TAG, ">>> SENDING CONTROL [RequestState]: force=$force hasState=$hasReceivedStateUpdate ready=${SoundcoreStateManager.isReady} | bytes=[$hexBytes]")
-        sendRawPacket(packetBytes)
+        val expectedCentralGen = centralSessionGeneration
+        val status = EarbudCommunicationCenter.submitQuery(
+            sessionGeneration = expectedCentralGen,
+            queryKey = EarbudQueryKey.FULL_STATE,
+            minIntervalMs = minInterval,
+            force = force,
+            inFlightTimeoutMs = 1_500L,
+            onRefetchRequested = { sendRequestState(force = true) },
+        ) {
+            val packetBytes = SoundcorePacket.buildRequestStatePacket()
+            val hexBytes = packetBytes.joinToString(" ") { "%02X".format(it) }
+            Log.i(TAG, ">>> SENDING CONTROL [RequestState]: force=$force hasState=$hasReceivedStateUpdate ready=${SoundcoreStateManager.isReady} | bytes=[$hexBytes]")
+            if (!sendRawPacket(packetBytes)) {
+                EarbudCommunicationCenter.markQueryCompleted(expectedCentralGen, EarbudQueryKey.FULL_STATE)
+            }
+        }
+        if (status == QueryAcquireStatus.THROTTLED || status == QueryAcquireStatus.DEDUPLICATED) {
+            Log.d(TAG, "sendRequestState skipped ($status; hasState=$hasReceivedStateUpdate, ready=${SoundcoreStateManager.isReady})")
+        }
     }
 
     private fun sendRawPacket(bytes: ByteArray): Boolean {
@@ -1312,43 +1460,19 @@ object SoundcoreBackend : EarbudBackend {
         }
     }
 
-    private fun registerControlReceiver(context: Context) {
-        if (receiverRegistered) return
-        val filter = IntentFilter().apply {
-            addHuaweiPodsAction(HuaweiPodsAction.ACTION_ANC_SELECT)
-            addHuaweiPodsAction(HuaweiPodsAction.ACTION_CYCLE_ANC)
-            addHuaweiPodsAction(HuaweiPodsAction.ACTION_REFRESH_STATUS)
-            addHuaweiPodsAction(HuaweiPodsAction.ACTION_PODS_UI_INIT)
-            addHuaweiPodsAction(HuaweiPodsAction.ACTION_HUAWEI_ANC_LEVEL_SET)
-            addHuaweiPodsAction(HuaweiPodsAction.ACTION_HUAWEI_ANC_REFRESH)
-            addHuaweiPodsAction(HuaweiPodsAction.ACTION_HUAWEI_LOW_LATENCY_SET)
-            addHuaweiPodsAction(HuaweiPodsAction.ACTION_HUAWEI_WEAR_DETECTION_SET)
-            addHuaweiPodsAction(HuaweiPodsAction.ACTION_HUAWEI_WEAR_DETECTION_REFRESH)
-            addHuaweiPodsAction(HuaweiPodsAction.ACTION_SOUNDCORE_BUTTON_SET)
-            addHuaweiPodsAction(HuaweiPodsAction.ACTION_SOUNDCORE_BUTTON_RESET)
-            addHuaweiPodsAction(HuaweiPodsAction.ACTION_SOUNDCORE_BUTTON_REFRESH)
-            addHuaweiPodsAction(HuaweiPodsAction.ACTION_SOUNDCORE_LDAC_SET)
-            addHuaweiPodsAction(HuaweiPodsAction.ACTION_SOUNDCORE_LDAC_REFRESH)
-            addHuaweiPodsAction(HuaweiPodsAction.ACTION_SOUNDCORE_SURROUND_SET)
-            addHuaweiPodsAction(HuaweiPodsAction.ACTION_SOUNDCORE_SURROUND_REFRESH)
-            addHuaweiPodsAction(HuaweiPodsAction.ACTION_SOUNDCORE_AUDIO_SETTINGS_REFRESH)
-            addHuaweiPodsAction(HuaweiPodsAction.ACTION_SOUNDCORE_ENVIRONMENT_DETECTION_SET)
-            addHuaweiPodsAction(HuaweiPodsAction.ACTION_SOUNDCORE_TRANSPARENCY_MODE_SET)
-            addHuaweiPodsAction(HuaweiPodsAction.ACTION_SOUNDCORE_WIND_NOISE_SET)
-        }
-        runCatching {
-            context.registerReceiver(controlReceiver, filter, Context.RECEIVER_EXPORTED)
-            receiverRegistered = true
-        }.onFailure {
-            Log.w(TAG, "Failed to register control receiver", it)
-        }
-    }
-
     private fun sendConnectionState(state: String) {
         val currentDevice = activeDevice ?: return
         val deviceName = currentDevice.name ?: currentDevice.alias ?: activeModel.displayName
-        val ctx = appContext ?: return
-        sendAppBroadcast(ctx, HuaweiPodsAction.ACTION_PODS_CONNECTION_STATE_CHANGED) {
+        EarbudCommunicationCenter.publishStatus(
+            action = HuaweiPodsAction.ACTION_PODS_CONNECTION_STATE_CHANGED,
+            audience = BroadcastAudience.APP_ONLY,
+            contextOverride = appContext,
+            deviceOverride = currentDevice,
+            routeOverride = activeRoute,
+            vendorOverride = "soundcore",
+            deviceNameOverride = deviceName,
+            sessionIdOverride = bottomPopupSessionId,
+        ) {
             putExtra("address", currentDevice.address)
             putExtra("device_name", deviceName)
             putExtra("state", state)
@@ -1356,38 +1480,39 @@ object SoundcoreBackend : EarbudBackend {
     }
 
     private fun sendConnectedBroadcast(device: BluetoothDevice, deviceName: String) {
-        val ctx = appContext ?: return
         val routeStr = encodeHuaweiDeviceRouteForBroadcast(activeRoute)
-        sendAppBroadcast(ctx, HuaweiPodsAction.ACTION_PODS_CONNECTED) {
-            putExtra("address", device.address)
-            putExtra("device_name", deviceName)
-            routeStr?.let { putExtra(HuaweiPodsAction.EXTRA_DEVICE_ROUTE, it) }
-        }
-        sendExternalBroadcast(ctx, HuaweiPodsAction.ACTION_PODS_CONNECTED) {
-            putExtra("device_name", deviceName)
-            routeStr?.let { putExtra(HuaweiPodsAction.EXTRA_DEVICE_ROUTE, it) }
-        }
-        sendWidgetBroadcast(ctx, HuaweiPodsAction.ACTION_PODS_CONNECTED) {
+        EarbudCommunicationCenter.publishStatus(
+            action = HuaweiPodsAction.ACTION_PODS_CONNECTED,
+            audience = BroadcastAudience.ALL_INCLUDING_WIDGET,
+            contextOverride = appContext,
+            deviceOverride = device,
+            routeOverride = activeRoute,
+            vendorOverride = "soundcore",
+            deviceNameOverride = deviceName,
+            sessionIdOverride = bottomPopupSessionId,
+        ) {
             putExtra("device_name", deviceName)
             routeStr?.let { putExtra(HuaweiPodsAction.EXTRA_DEVICE_ROUTE, it) }
         }
     }
 
     private fun sendDisconnectedBroadcast(device: BluetoothDevice) {
-        val ctx = appContext ?: return
-        sendAppBroadcast(ctx, HuaweiPodsAction.ACTION_PODS_DISCONNECTED) {
-            putExtra("address", device.address)
-        }
-        sendExternalBroadcast(ctx, HuaweiPodsAction.ACTION_PODS_DISCONNECTED) {
-            putExtra("address", device.address)
-        }
-        sendWidgetBroadcast(ctx, HuaweiPodsAction.ACTION_PODS_DISCONNECTED) {
+        val deviceName = runCatching { device.name ?: device.alias }.getOrNull() ?: activeModel.displayName
+        EarbudCommunicationCenter.publishStatus(
+            action = HuaweiPodsAction.ACTION_PODS_DISCONNECTED,
+            audience = BroadcastAudience.ALL_INCLUDING_WIDGET,
+            contextOverride = appContext,
+            deviceOverride = device,
+            routeOverride = activeRoute,
+            vendorOverride = "soundcore",
+            deviceNameOverride = deviceName,
+            sessionIdOverride = bottomPopupSessionId,
+        ) {
             putExtra("address", device.address)
         }
     }
 
     private fun sendBattery(battery: BatteryParams) {
-        val ctx = appContext ?: return
         val hasLeft = battery.left?.isConnected == true && (battery.left?.battery ?: 0) > 0
         val hasRight = battery.right?.isConnected == true && (battery.right?.battery ?: 0) > 0
         if (!hasLeft && !hasRight) {
@@ -1396,18 +1521,19 @@ object SoundcoreBackend : EarbudBackend {
         }
         val knownAncMode = resolveSoundcoreBatteryAncExtra(SoundcoreStateManager.isReady, _state.value.ancMode)
         Log.i(TAG, "sendBattery: L=${battery.left?.battery}%(chg=${battery.left?.isCharging}) R=${battery.right?.battery}%(chg=${battery.right?.isCharging}) Case=${battery.case?.battery}%(chg=${battery.case?.isCharging}) isReady=${SoundcoreStateManager.isReady} anc=$knownAncMode")
-        sendAppBroadcast(ctx, HuaweiPodsAction.ACTION_PODS_BATTERY_CHANGED) {
-            putExtra("status", battery)
-            putExtra("is_ready", SoundcoreStateManager.isReady)
-            knownAncMode?.let { putExtra("anc_status", it) }
-            putBatteryExtras(battery)
-        }
-        sendExternalBroadcast(ctx, HuaweiPodsAction.ACTION_PODS_BATTERY_CHANGED) {
-            putExtra("status", battery)
-            putExtra("is_ready", SoundcoreStateManager.isReady)
-            putBatteryExtras(battery)
-        }
-        sendWidgetBroadcast(ctx, HuaweiPodsAction.ACTION_PODS_BATTERY_CHANGED) {
+        EarbudCommunicationCenter.publishStatus(
+            action = HuaweiPodsAction.ACTION_PODS_BATTERY_CHANGED,
+            audience = BroadcastAudience.ALL_INCLUDING_WIDGET,
+            contextOverride = appContext,
+            deviceOverride = activeDevice,
+            routeOverride = activeRoute,
+            vendorOverride = "soundcore",
+            deviceNameOverride = activeDevice?.let { it.name ?: it.alias ?: activeModel.displayName },
+            sessionIdOverride = bottomPopupSessionId,
+            fillApp = {
+                knownAncMode?.let { putExtra("anc_status", it) }
+            },
+        ) {
             putExtra("status", battery)
             putExtra("is_ready", SoundcoreStateManager.isReady)
             putBatteryExtras(battery)
@@ -1435,21 +1561,19 @@ object SoundcoreBackend : EarbudBackend {
             Log.d(TAG, "Skipping sendAnc for unknown mode")
             return
         }
-        val ctx = appContext ?: return
         val isAdaptive = isAdaptiveOverride ?: _state.value.isAdaptiveAnc
         val subMode = SoundcoreStateManager.cachedManualAncLevel
         activeDevice?.let { ColorOsSystemBatteryBridge.setLatestAnc(it.address, mode, isAdaptive) }
-        sendAppBroadcast(ctx, HuaweiPodsAction.ACTION_PODS_ANC_CHANGED) {
-            putExtra("status", mode.broadcastStatus)
-            putExtra("is_adaptive", isAdaptive)
-            if (subMode != null) putExtra("submode", subMode)
-        }
-        sendExternalBroadcast(ctx, HuaweiPodsAction.ACTION_PODS_ANC_CHANGED) {
-            putExtra("status", mode.broadcastStatus)
-            putExtra("is_adaptive", isAdaptive)
-            if (subMode != null) putExtra("submode", subMode)
-        }
-        sendWidgetBroadcast(ctx, HuaweiPodsAction.ACTION_PODS_ANC_CHANGED) {
+        EarbudCommunicationCenter.publishStatus(
+            action = HuaweiPodsAction.ACTION_PODS_ANC_CHANGED,
+            audience = BroadcastAudience.ALL_INCLUDING_WIDGET,
+            contextOverride = appContext,
+            deviceOverride = activeDevice,
+            routeOverride = activeRoute,
+            vendorOverride = "soundcore",
+            deviceNameOverride = activeDevice?.let { it.name ?: it.alias ?: activeModel.displayName },
+            sessionIdOverride = bottomPopupSessionId,
+        ) {
             putExtra("status", mode.broadcastStatus)
             putExtra("is_adaptive", isAdaptive)
             if (subMode != null) putExtra("submode", subMode)
@@ -1457,31 +1581,17 @@ object SoundcoreBackend : EarbudBackend {
     }
 
     private fun sendAncLevel(level: Int) {
-        val ctx = appContext ?: return
-        sendAppBroadcast(ctx, HuaweiPodsAction.ACTION_HUAWEI_ANC_LEVEL_CHANGED) {
+        EarbudCommunicationCenter.publishStatus(
+            action = HuaweiPodsAction.ACTION_HUAWEI_ANC_LEVEL_CHANGED,
+            audience = BroadcastAudience.APP_AND_EXTERNAL,
+            contextOverride = appContext,
+            deviceOverride = activeDevice,
+            routeOverride = activeRoute,
+            vendorOverride = "soundcore",
+            deviceNameOverride = activeDevice?.let { it.name ?: it.alias ?: activeModel.displayName },
+            sessionIdOverride = bottomPopupSessionId,
+        ) {
             putExtra("level", level)
-        }
-        sendExternalBroadcast(ctx, HuaweiPodsAction.ACTION_HUAWEI_ANC_LEVEL_CHANGED) {
-            putExtra("level", level)
-        }
-    }
-
-    private fun sendWidgetBroadcast(ctx: Context, action: String, fill: Intent.() -> Unit = {}) {
-        val currentDevice = activeDevice
-        runCatching {
-            val intent = Intent(action).apply {
-                component = ComponentName(
-                    BuildConfig.APPLICATION_ID,
-                    "moe.chenxy.huaweipods.widget.SoundcoreWidgetReceiver"
-                )
-                putExtra("vendor", "soundcore")
-                currentDevice?.let {
-                    putExtra("address", it.address)
-                    putExtra("device_name", it.name ?: it.alias ?: activeModel.displayName)
-                }
-                fill()
-            }
-            ctx.sendBroadcast(intent)
         }
     }
 
@@ -1495,28 +1605,6 @@ object SoundcoreBackend : EarbudBackend {
         putExtra("case_battery", status.case?.battery ?: 0)
         putExtra("case_charging", status.case?.isCharging ?: false)
         putExtra("case_connected", status.case?.isConnected ?: false)
-    }
-
-    private fun sendAppBroadcast(ctx: Context, action: String, fill: Intent.() -> Unit = {}) {
-        val currentDevice = activeDevice
-        val routeStr = encodeHuaweiDeviceRouteForBroadcast(activeRoute)
-        val sessionId = bottomPopupSessionId
-        Intent(action).apply {
-            putExtra("vendor", "soundcore")
-            if (sessionId.isNotEmpty()) {
-                putExtra(BottomPopupSessions.EXTRA_SESSION_ID, sessionId)
-            }
-            putExtra(HuaweiPodsAction.EXTRA_EVENT_ELAPSED_REALTIME, SystemClock.elapsedRealtime())
-            routeStr?.let { putExtra(HuaweiPodsAction.EXTRA_DEVICE_ROUTE, it) }
-            currentDevice?.let {
-                putExtra("address", it.address)
-                putExtra("device_name", it.name ?: it.alias ?: activeModel.displayName)
-            }
-            fill()
-            setPackage(BuildConfig.APPLICATION_ID)
-            addFlags(Intent.FLAG_RECEIVER_FOREGROUND)
-            ctx.sendHeadsetAppBroadcast(this)
-        }
     }
 
     @SuppressLint("MissingPermission")
@@ -1577,34 +1665,6 @@ object SoundcoreBackend : EarbudBackend {
     ): Boolean = sessionGenerationRef.get() == generation &&
         activeDevice?.address.equals(address, ignoreCase = true) &&
         activeRoute == route
-
-    private fun sendExternalBroadcast(ctx: Context, action: String, fill: Intent.() -> Unit = {}) {
-        val currentDevice = activeDevice
-        val routeStr = encodeHuaweiDeviceRouteForBroadcast(activeRoute)
-        val targets = buildList {
-            add("com.heytap.mydevices")
-            add("com.oplus.wirelesssettings")
-            add("com.android.bluetooth")
-            if (HuaweiPodsAction.canonical(action) in SYSTEM_UI_STATE_ACTIONS) {
-                add("com.android.systemui")
-            }
-        }
-        targets.forEach { targetPackage ->
-            Intent(action).apply {
-                putExtra("vendor", "soundcore")
-                putExtra(HuaweiPodsAction.EXTRA_EVENT_ELAPSED_REALTIME, SystemClock.elapsedRealtime())
-                routeStr?.let { putExtra(HuaweiPodsAction.EXTRA_DEVICE_ROUTE, it) }
-                currentDevice?.let {
-                    putExtra("address", it.address)
-                    putExtra("device_name", it.name ?: it.alias ?: activeModel.displayName)
-                }
-                fill()
-                setPackage(targetPackage)
-                addFlags(Intent.FLAG_RECEIVER_FOREGROUND)
-                runCatching { ctx.sendIdentitySharingBroadcast(this) }
-            }
-        }
-    }
 
     override fun audioSessionAddress(): String? = activeDevice?.address
 

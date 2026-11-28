@@ -40,7 +40,10 @@ object CaptureContract {
         )
     }
 
-    fun createShareIntent(export: CaptureExport): Intent {
+    fun createShareIntent(
+        export: CaptureExport,
+        chooserTitle: String = "Share capture archive",
+    ): Intent {
         val sendIntent = Intent(Intent.ACTION_SEND).apply {
             type = MIME_CAPTURE_ARCHIVE
             putExtra(Intent.EXTRA_STREAM, export.uri)
@@ -51,7 +54,7 @@ object CaptureContract {
             clipData = ClipData.newRawUri(export.fileName, export.uri)
             addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
         }
-        return Intent.createChooser(sendIntent, "分享抓包文件")
+        return Intent.createChooser(sendIntent, chooserTitle)
     }
 }
 

@@ -772,7 +772,10 @@ private fun CaptureGuideScreen(
                                         }
                                     }
                                     .onSuccess { export ->
-                                        val shareIntent = CaptureContract.createShareIntent(export)
+                                        val shareIntent = CaptureContract.createShareIntent(
+                                            export,
+                                            context.getString(R.string.debug_capture_share_chooser),
+                                        )
                                         context.startActivity(shareIntent)
                                     }
                                     .onFailure {
@@ -1020,7 +1023,7 @@ private fun HeadsetDetectionContent(
             result.devices.forEach { device ->
                 Spacer(Modifier.height(6.dp))
                 SelectionRow(
-                    title = device.selectionLabel(),
+                    title = device.selectionLabel(LocalContext.current),
                     selected = selectedFromConnection && selectedAddress == device.address,
                     onClick = { onSelect(device) },
                 )
@@ -1388,13 +1391,13 @@ private fun normalizeStoredHeadsetName(value: String?): String = when (value.orE
     else -> value.orEmpty().trim()
 }
 
-private fun ConnectedHeadset.selectionLabel(): String {
+private fun ConnectedHeadset.selectionLabel(context: android.content.Context): String {
     val profileLabel = profiles
         .sortedBy { it.ordinal }
         .joinToString("/") { profile ->
             when (profile) {
-                HeadsetProfile.A2DP -> "媒体音频"
-                HeadsetProfile.HEADSET -> "通话音频"
+                HeadsetProfile.A2DP -> context.getString(R.string.debug_capture_profile_a2dp)
+                HeadsetProfile.HEADSET -> context.getString(R.string.debug_capture_profile_headset)
                 HeadsetProfile.LE_AUDIO -> "LE Audio"
             }
         }

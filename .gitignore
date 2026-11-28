@@ -37,3 +37,7 @@ opencode.json
 # Local recon artifacts (firmware dumps, APK pulls, reports)
 /.local/
 /OpenSCQ30/
+
+# Local direnv state
+/.direnv/
+/.envrc

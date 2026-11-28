@@ -49,6 +49,22 @@
             installDebug = ":app:installDebug";
           };
 
+          androidStudio = pkgs.writeShellApplication {
+            name = "studio";
+            runtimeInputs = [
+              jdk
+              androidSdk
+              pkgs.android-studio
+            ];
+            text = ''
+              export ANDROID_HOME="${sdk}"
+              export ANDROID_SDK_ROOT="${sdk}"
+              export JAVA_HOME="${javaHome}"
+              export GRADLE_OPTS="-Dorg.gradle.project.android.aapt2FromMavenOverride=${aapt2}"
+              exec android-studio "$@"
+            '';
+          };
+
           mkGradleApp =
             name: task:
             let
@@ -109,26 +125,10 @@
 
           apps = (lib.mapAttrs mkGradleApp gradleTasks) // {
             default = mkGradleApp "assembleDebug" gradleTasks.assembleDebug;
-            studio = {
-              type = "app";
-              program = lib.getExe (
-                pkgs.writeShellApplication {
-                  name = "studio";
-                  runtimeInputs = [
-                    jdk
-                    androidSdk
-                    pkgs.android-studio
-                  ];
-                  text = ''
-                    export ANDROID_HOME="${sdk}"
-                    export ANDROID_SDK_ROOT="${sdk}"
-                    export JAVA_HOME="${javaHome}"
-                    export GRADLE_OPTS="-Dorg.gradle.project.android.aapt2FromMavenOverride=${aapt2}"
-                    exec android-studio "$@"
-                  '';
-                }
-              );
-            };
+            # studio = {
+            #   type = "app";
+            #   program = lib.getExe androidStudio;
+            # };
           };
         };
     };

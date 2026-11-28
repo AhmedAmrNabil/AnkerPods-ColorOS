@@ -150,6 +150,9 @@ object ColorOsMyDevicesHook : HookContext() {
         runCatching { hookOplusBluetoothAdapterWrapper() }
             .onSuccess { Log.i(TAG, "OplusBluetoothAdapterWrapper hook installed") }
             .onFailure { Log.w(TAG, "OplusBluetoothAdapterWrapper hook failed", it) }
+        runCatching { hookAirpodsBluetoothGateway() }
+            .onSuccess { Log.i(TAG, "AirpodsBluetoothGateway hook installed") }
+            .onFailure { Log.w(TAG, "AirpodsBluetoothGateway hook failed", it) }
         runCatching { hookOplusBluetoothDevice() }
             .onSuccess { Log.i(TAG, "OplusBluetoothDevice hook installed") }
             .onFailure { Log.w(TAG, "OplusBluetoothDevice hook failed", it) }
@@ -212,132 +215,339 @@ object ColorOsMyDevicesHook : HookContext() {
         runCatching { context.sendIdentitySharingBroadcast(Intent(intent).apply { setPackage(BLUETOOTH_PACKAGE) }) }
     }
 
+    private fun resolveBatteryArray(address: String): IntArray? {
+        if (!isSupportedAddress(address)) return null
+        val dev = bluetoothDevice(address)
+        if (!isDeviceConnected(dev)) return null
+        val battery = latestBatteries[address.uppercase()] ?: return null
+        val info = colorOsTwsBatteryInfo(battery)
+        if (info[2] <= 0 || info[5] == COLOR_OS_CHARGE_DISCONNECTED) {
+            val prevCase = battery.case ?: latestBatteries[address.uppercase()]?.case
+            info[2] = if (prevCase != null && prevCase.isConnected && prevCase.battery > 0) prevCase.battery else 100
+            info[5] = if (prevCase?.isCharging == true) COLOR_OS_CHARGE_CHARGING else COLOR_OS_CHARGE_NOT_CHARGING
+        }
+        return info
+    }
+
+    private fun handleExtendFeatureWrite(address: String, feat: Int, value: Int): Boolean {
+        if (!isSupportedAddress(address)) return false
+        val upper = address.uppercase()
+        when (feat) {
+            4 -> {
+                val (mode, isAdaptive, subMode) = when (value) {
+                    1 -> Triple(NoiseControlMode.OFF, false, null)
+                    2 -> Triple(NoiseControlMode.NOISE_CANCELLATION, false, null)
+                    3 -> Triple(NoiseControlMode.TRANSPARENCY, false, null)
+                    4 -> Triple(NoiseControlMode.NOISE_CANCELLATION, true, 3)
+                    else -> Triple(NoiseControlMode.OFF, false, null)
+                }
+                latestAncModes[upper] = mode
+                latestAncAdaptive[upper] = isAdaptive
+                refreshQuickControls(upper)
+                notifyAirpodsNoiseMode(address, mode, isAdaptive)
+                val context = currentApplicationOrNull() ?: statusReceiverContext
+                if (context != null) {
+                    dispatchAncSelect(context, address, mode, isAdaptive, subMode)
+                }
+                return true
+            }
+            32 -> {
+                val enabled = value == 1
+                latestWearDetection[upper] = enabled
+                refreshQuickControls(upper)
+                val context = currentApplicationOrNull() ?: statusReceiverContext
+                if (context != null) {
+                    val dev = bluetoothDevice(address)
+                    val route = resolveHuaweiDeviceRoute(address, dev?.name ?: dev?.alias)
+                    dev?.let {
+                        sendControl(context, HuaweiPodsAction.ACTION_HUAWEI_WEAR_DETECTION_SET, it, route) {
+                            putExtra(HuaweiPodsAction.EXTRA_HUAWEI_WEAR_DETECTION_ENABLED, enabled)
+                        }
+                    }
+                }
+                return true
+            }
+            4096 -> {
+                val enabled = value == 1
+                latestLowLatency[upper] = enabled
+                refreshQuickControls(upper)
+                val context = currentApplicationOrNull() ?: statusReceiverContext
+                if (context != null) {
+                    val dev = bluetoothDevice(address)
+                    val route = resolveHuaweiDeviceRoute(address, dev?.name ?: dev?.alias)
+                    dev?.let { requestLowLatency(context, it, route, enabled) }
+                }
+                return true
+            }
+            else -> return false
+        }
+    }
+
+    private fun okIdentifyOutcome(outcomeClass: Class<*>): Any? = runCatching {
+        val companion = runCatching { outcomeClass.getField("c").get(null) }.getOrNull()
+            ?: outcomeClass.declaredFields.firstOrNull {
+                Modifier.isStatic(it.modifiers) && it.type != outcomeClass
+            }?.apply { isAccessible = true }?.get(null)
+            ?: return@runCatching null
+        val okMethod = runCatching { companion.javaClass.getMethod("c") }.getOrNull()
+            ?: companion.javaClass.declaredMethods.firstOrNull {
+                it.parameterCount == 0 && it.returnType == outcomeClass
+            }?.apply { isAccessible = true }
+            ?: return@runCatching null
+        okMethod.invoke(companion)
+    }.getOrNull()
+
+    private fun hookAirpodsBluetoothGateway() {
+        val cls = runCatching {
+            findClass("com.heytap.mydevices.plugin.airpods.core.AirpodsBluetoothGateway")
+        }.getOrNull() ?: return
+
+        // f(BluetoothDevice): aa.lF (IdentifyOutcome)
+        runCatching {
+            val method = cls.getDeclaredMethod("f", BluetoothDevice::class.java)
+            hookBefore(method) {
+                val dev = args.firstOrNull() as? BluetoothDevice ?: return@hookBefore
+                if (isSupportedDevice(dev)) {
+                    okIdentifyOutcome(method.returnType)?.let { result = it }
+                }
+            }
+        }.onFailure { Log.w(TAG, "AirpodsBluetoothGateway.f hook unavailable", it) }
+
+        // g(String): aa.lF (IdentifyOutcome)
+        runCatching {
+            val method = cls.getDeclaredMethod("g", String::class.java)
+            hookBefore(method) {
+                val addr = args.firstOrNull() as? String ?: return@hookBefore
+                if (isSupportedAddress(addr)) {
+                    okIdentifyOutcome(method.returnType)?.let { result = it }
+                }
+            }
+        }.onFailure { Log.w(TAG, "AirpodsBluetoothGateway.g hook unavailable", it) }
+
+        // h(BluetoothDevice): boolean
+        runCatching {
+            val method = cls.getDeclaredMethod("h", BluetoothDevice::class.java)
+            if (method.returnType == Boolean::class.javaPrimitiveType) {
+                hookBefore(method) {
+                    val dev = args.firstOrNull() as? BluetoothDevice ?: return@hookBefore
+                    if (isSupportedDevice(dev)) result = true
+                }
+            }
+        }.onFailure { Log.w(TAG, "AirpodsBluetoothGateway.h hook unavailable", it) }
+
+        // i(String): boolean
+        runCatching {
+            val method = cls.getDeclaredMethod("i", String::class.java)
+            if (method.returnType == Boolean::class.javaPrimitiveType) {
+                hookBefore(method) {
+                    val addr = args.firstOrNull() as? String ?: return@hookBefore
+                    if (isSupportedAddress(addr)) result = true
+                }
+            }
+        }.onFailure { Log.w(TAG, "AirpodsBluetoothGateway.i hook unavailable", it) }
+
+        // c(String): int[] (getBatteryInfoSync)
+        runCatching {
+            val method = cls.getDeclaredMethod("c", String::class.java)
+            if (method.returnType == IntArray::class.java) {
+                hookBefore(method) {
+                    val addr = args.firstOrNull() as? String ?: return@hookBefore
+                    resolveBatteryArray(addr)?.let { result = it }
+                }
+            }
+        }.onFailure { Log.w(TAG, "AirpodsBluetoothGateway.c hook unavailable", it) }
+
+        // e(BluetoothDevice): String (getModel)
+        runCatching {
+            val method = cls.getDeclaredMethod("e", BluetoothDevice::class.java)
+            if (method.returnType == String::class.java) {
+                hookBefore(method) {
+                    val dev = args.firstOrNull() as? BluetoothDevice ?: return@hookBefore
+                    if (isSupportedDevice(dev)) result = "AirPods Pro 2"
+                }
+            }
+        }.onFailure { Log.w(TAG, "AirpodsBluetoothGateway.e hook unavailable", it) }
+
+        // j(String, int, int): void (setExtendFeatureStatus)
+        runCatching {
+            val method = cls.getDeclaredMethod(
+                "j",
+                String::class.java,
+                Int::class.javaPrimitiveType!!,
+                Int::class.javaPrimitiveType!!,
+            )
+            hookBefore(method) {
+                val addr = args.firstOrNull() as? String ?: return@hookBefore
+                val feat = args.getOrNull(1) as? Int ?: return@hookBefore
+                val value = args.getOrNull(2) as? Int ?: return@hookBefore
+                if (handleExtendFeatureWrite(addr, feat, value)) result = null
+            }
+        }.onFailure { Log.w(TAG, "AirpodsBluetoothGateway.j hook unavailable", it) }
+    }
+
     private fun hookOplusBluetoothAdapterWrapper() {
         val cls = runCatching {
             findClass("com.heytap.mydevices.core.bluetooth.OplusBluetoothAdapterWrapper")
         }.getOrNull() ?: return
 
-        // c(BluetoothDevice): checkIsAirpodsDevice
+        // COS 17.0.1: j(BluetoothDevice) / k(String): getDeviceExtendFeatureMask -> int
         runCatching {
-            val method = cls.getDeclaredMethod("c", BluetoothDevice::class.java)
-            hookBefore(method) {
-                val dev = args.firstOrNull() as? BluetoothDevice ?: return@hookBefore
-                if (isSupportedDevice(dev)) result = true
-            }
-        }.onFailure { Log.w(TAG, "OplusBluetoothAdapterWrapper.c hook unavailable", it) }
-
-        // d(String): checkIsAirpodsDevice by address
-        runCatching {
-            val method = cls.getDeclaredMethod("d", String::class.java)
-            hookBefore(method) {
-                val addr = args.firstOrNull() as? String ?: return@hookBefore
-                if (isSupportedAddress(addr)) result = true
-            }
-        }.onFailure { Log.w(TAG, "OplusBluetoothAdapterWrapper.d hook unavailable", it) }
-
-        // o(String): getBatteryInfoSync -> int[]
-        runCatching {
-            val method = cls.getDeclaredMethod("o", String::class.java)
-            hookBefore(method) {
-                val addr = args.firstOrNull() as? String ?: return@hookBefore
-                if (isSupportedAddress(addr)) {
-                    val dev = bluetoothDevice(addr)
-                    if (!isDeviceConnected(dev)) return@hookBefore
-                    val battery = latestBatteries[addr.uppercase()] ?: return@hookBefore
-                    val info = colorOsTwsBatteryInfo(battery)
-                    if (info[2] <= 0 || info[5] == COLOR_OS_CHARGE_DISCONNECTED) {
-                        val prevCase = battery.case ?: latestBatteries[addr.uppercase()]?.case
-                        info[2] = if (prevCase != null && prevCase.isConnected && prevCase.battery > 0) prevCase.battery else 100
-                        info[5] = if (prevCase?.isCharging == true) COLOR_OS_CHARGE_CHARGING else COLOR_OS_CHARGE_NOT_CHARGING
-                    }
-                    result = info
+            val method = cls.getDeclaredMethod("j", BluetoothDevice::class.java)
+            if (method.returnType == Int::class.javaPrimitiveType) {
+                hookBefore(method) {
+                    val dev = args.firstOrNull() as? BluetoothDevice ?: return@hookBefore
+                    if (isSupportedDevice(dev)) result = EXTEND_FEATURE_MASK
                 }
             }
-        }.onFailure { Log.w(TAG, "OplusBluetoothAdapterWrapper.o hook unavailable", it) }
+        }.onFailure { Log.d(TAG, "OplusBluetoothAdapterWrapper.j hook unavailable") }
 
         runCatching {
-            val nMethod = cls.declaredMethods.firstOrNull { it.name == "n" && it.parameterTypes.size == 2 }
+            val method = cls.getDeclaredMethod("k", String::class.java)
+            if (method.returnType == Int::class.javaPrimitiveType) {
+                hookBefore(method) {
+                    val addr = args.firstOrNull() as? String ?: return@hookBefore
+                    if (isSupportedAddress(addr)) result = EXTEND_FEATURE_MASK
+                }
+            }
+        }.onFailure { Log.d(TAG, "OplusBluetoothAdapterWrapper.k hook unavailable") }
+
+        // COS 17.0.1: o(BluetoothDevice, int) / p(String, int): getExtendFeatureStatus -> int
+        runCatching {
+            val method = cls.getDeclaredMethod("o", BluetoothDevice::class.java, Int::class.javaPrimitiveType!!)
+            if (method.returnType == Int::class.javaPrimitiveType) {
+                hookBefore(method) {
+                    val dev = args.firstOrNull() as? BluetoothDevice ?: return@hookBefore
+                    val feat = args.getOrNull(1) as? Int ?: return@hookBefore
+                    if (isSupportedDevice(dev)) {
+                        getFeatureStatus(dev.address, feat)?.let { result = it }
+                    }
+                }
+            }
+        }.onFailure { Log.d(TAG, "OplusBluetoothAdapterWrapper.o(BluetoothDevice, int) hook unavailable") }
+
+        runCatching {
+            val method = cls.getDeclaredMethod("p", String::class.java, Int::class.javaPrimitiveType!!)
+            if (method.returnType == Int::class.javaPrimitiveType) {
+                hookBefore(method) {
+                    val addr = args.firstOrNull() as? String ?: return@hookBefore
+                    val feat = args.getOrNull(1) as? Int ?: return@hookBefore
+                    if (isSupportedAddress(addr)) {
+                        getFeatureStatus(addr, feat)?.let { result = it }
+                    }
+                }
+            }
+        }.onFailure { Log.d(TAG, "OplusBluetoothAdapterWrapper.p hook unavailable") }
+
+        // COS 16.x fallbacks (gated strictly on returnType so COS 17 obfuscated collisions are ignored):
+        runCatching {
+            val method = cls.getDeclaredMethod("c", BluetoothDevice::class.java)
+            if (method.returnType == Boolean::class.javaPrimitiveType) {
+                hookBefore(method) {
+                    val dev = args.firstOrNull() as? BluetoothDevice ?: return@hookBefore
+                    if (isSupportedDevice(dev)) result = true
+                }
+            }
+        }
+
+        runCatching {
+            val method = cls.getDeclaredMethod("d", String::class.java)
+            if (method.returnType == Boolean::class.javaPrimitiveType) {
+                hookBefore(method) {
+                    val addr = args.firstOrNull() as? String ?: return@hookBefore
+                    if (isSupportedAddress(addr)) result = true
+                }
+            }
+        }
+
+        runCatching {
+            val method = cls.getDeclaredMethod("o", String::class.java)
+            if (method.returnType == IntArray::class.java) {
+                hookBefore(method) {
+                    val addr = args.firstOrNull() as? String ?: return@hookBefore
+                    resolveBatteryArray(addr)?.let { result = it }
+                }
+            }
+        }
+
+        runCatching {
+            val nMethod = cls.declaredMethods.firstOrNull {
+                it.name == "n" && it.parameterTypes.size == 2 && it.returnType == IntArray::class.java
+            }
             if (nMethod != null) {
                 hookBefore(nMethod) {
                     val addr = args.firstOrNull() as? String ?: return@hookBefore
+                    resolveBatteryArray(addr)?.let { result = it }
+                }
+            }
+        }
+
+        runCatching {
+            val method = cls.getDeclaredMethod("l", BluetoothDevice::class.java)
+            if (method.returnType == String::class.java) {
+                hookBefore(method) {
+                    val dev = args.firstOrNull() as? BluetoothDevice ?: return@hookBefore
+                    if (isSupportedDevice(dev)) result = "AirPods Pro 2"
+                }
+            }
+        }
+
+        runCatching {
+            val method = cls.getDeclaredMethod("G", BluetoothDevice::class.java, Int::class.javaPrimitiveType!!)
+            if (method.returnType == String::class.java) {
+                hookBefore(method) {
+                    val dev = args.firstOrNull() as? BluetoothDevice ?: return@hookBefore
+                    val id = args.getOrNull(1) as? Int ?: return@hookBefore
+                    if (id == 17 && isSupportedDevice(dev)) result = "oplusEarBuds"
+                }
+            }
+        }
+
+        runCatching {
+            val method = cls.getDeclaredMethod("u", BluetoothDevice::class.java)
+            if (method.returnType == Int::class.javaPrimitiveType) {
+                hookBefore(method) {
+                    val dev = args.firstOrNull() as? BluetoothDevice ?: return@hookBefore
+                    if (isSupportedDevice(dev)) result = EXTEND_FEATURE_MASK
+                }
+            }
+        }
+
+        runCatching {
+            val method = cls.getDeclaredMethod("v", String::class.java)
+            if (method.returnType == Int::class.javaPrimitiveType) {
+                hookBefore(method) {
+                    val addr = args.firstOrNull() as? String ?: return@hookBefore
+                    if (isSupportedAddress(addr)) result = EXTEND_FEATURE_MASK
+                }
+            }
+        }
+
+        runCatching {
+            val method = cls.getDeclaredMethod("y", String::class.java, Int::class.javaPrimitiveType!!)
+            if (method.returnType == Int::class.javaPrimitiveType) {
+                hookBefore(method) {
+                    val addr = args.firstOrNull() as? String ?: return@hookBefore
+                    val feat = args.getOrNull(1) as? Int ?: return@hookBefore
                     if (isSupportedAddress(addr)) {
-                        val dev = bluetoothDevice(addr)
-                        if (!isDeviceConnected(dev)) return@hookBefore
-                        val battery = latestBatteries[addr.uppercase()] ?: return@hookBefore
-                        val info = colorOsTwsBatteryInfo(battery)
-                        if (info[2] <= 0 || info[5] == COLOR_OS_CHARGE_DISCONNECTED) {
-                            val prevCase = battery.case ?: latestBatteries[addr.uppercase()]?.case
-                            info[2] = if (prevCase != null && prevCase.isConnected && prevCase.battery > 0) prevCase.battery else 100
-                            info[5] = if (prevCase?.isCharging == true) COLOR_OS_CHARGE_CHARGING else COLOR_OS_CHARGE_NOT_CHARGING
-                        }
-                        result = info
+                        getFeatureStatus(addr, feat)?.let { result = it }
                     }
                 }
             }
-        }.onFailure { Log.w(TAG, "OplusBluetoothAdapterWrapper.n hook unavailable", it) }
+        }
 
-        // l(BluetoothDevice): getAirpodsModel -> String
-        runCatching {
-            val method = cls.getDeclaredMethod("l", BluetoothDevice::class.java)
-            hookBefore(method) {
-                val dev = args.firstOrNull() as? BluetoothDevice ?: return@hookBefore
-                if (isSupportedDevice(dev)) result = "AirPods Pro 2"
-            }
-        }.onFailure { Log.w(TAG, "OplusBluetoothAdapterWrapper.l hook unavailable", it) }
-
-        // G(BluetoothDevice, int): getStringMetaData -> String
-        runCatching {
-            val method = cls.getDeclaredMethod("G", BluetoothDevice::class.java, Int::class.javaPrimitiveType!!)
-            hookBefore(method) {
-                val dev = args.firstOrNull() as? BluetoothDevice ?: return@hookBefore
-                val id = args.getOrNull(1) as? Int ?: return@hookBefore
-                if (id == 17 && isSupportedDevice(dev)) result = "oplusEarBuds"
-            }
-        }.onFailure { Log.w(TAG, "OplusBluetoothAdapterWrapper.G hook unavailable", it) }
-
-        // u(BluetoothDevice): getDeviceExtendFeatureMask -> int
-        runCatching {
-            val method = cls.getDeclaredMethod("u", BluetoothDevice::class.java)
-            hookBefore(method) {
-                val dev = args.firstOrNull() as? BluetoothDevice ?: return@hookBefore
-                if (isSupportedDevice(dev)) result = EXTEND_FEATURE_MASK
-            }
-        }.onFailure { Log.w(TAG, "OplusBluetoothAdapterWrapper.u hook unavailable", it) }
-
-        // v(String): getDeviceExtendFeatureMask by address -> int
-        runCatching {
-            val method = cls.getDeclaredMethod("v", String::class.java)
-            hookBefore(method) {
-                val addr = args.firstOrNull() as? String ?: return@hookBefore
-                if (isSupportedAddress(addr)) result = EXTEND_FEATURE_MASK
-            }
-        }.onFailure { Log.w(TAG, "OplusBluetoothAdapterWrapper.v hook unavailable", it) }
-
-        // y(String, int): getExtendFeatureStatus -> int
-        runCatching {
-            val method = cls.getDeclaredMethod("y", String::class.java, Int::class.javaPrimitiveType!!)
-            hookBefore(method) {
-                val addr = args.firstOrNull() as? String ?: return@hookBefore
-                val feat = args.getOrNull(1) as? Int ?: return@hookBefore
-                if (isSupportedAddress(addr)) {
-                    getFeatureStatus(addr, feat)?.let { result = it }
-                }
-            }
-        }.onFailure { Log.w(TAG, "OplusBluetoothAdapterWrapper.y hook unavailable", it) }
-
-        // x(BluetoothDevice, int): getExtendFeatureStatus -> int
         runCatching {
             val method = cls.getDeclaredMethod("x", BluetoothDevice::class.java, Int::class.javaPrimitiveType!!)
-            hookBefore(method) {
-                val dev = args.firstOrNull() as? BluetoothDevice ?: return@hookBefore
-                val feat = args.getOrNull(1) as? Int ?: return@hookBefore
-                if (isSupportedDevice(dev)) {
-                    getFeatureStatus(dev.address, feat)?.let { result = it }
+            if (method.returnType == Int::class.javaPrimitiveType) {
+                hookBefore(method) {
+                    val dev = args.firstOrNull() as? BluetoothDevice ?: return@hookBefore
+                    val feat = args.getOrNull(1) as? Int ?: return@hookBefore
+                    if (isSupportedDevice(dev)) {
+                        getFeatureStatus(dev.address, feat)?.let { result = it }
+                    }
                 }
             }
-        }.onFailure { Log.w(TAG, "OplusBluetoothAdapterWrapper.x hook unavailable", it) }
+        }
 
-        // W(String, int, int): setExtendFeatureStatus
         runCatching {
             val method = cls.getDeclaredMethod(
                 "W",
@@ -349,52 +559,9 @@ object ColorOsMyDevicesHook : HookContext() {
                 val addr = args.firstOrNull() as? String ?: return@hookBefore
                 val feat = args.getOrNull(1) as? Int ?: return@hookBefore
                 val value = args.getOrNull(2) as? Int ?: return@hookBefore
-                if (feat == 4 && isSupportedAddress(addr)) {
-                    val (mode, isAdaptive, subMode) = when (value) {
-                        1 -> Triple(NoiseControlMode.OFF, false, null)
-                        2 -> Triple(NoiseControlMode.NOISE_CANCELLATION, false, null)
-                        3 -> Triple(NoiseControlMode.TRANSPARENCY, false, null)
-                        4 -> Triple(NoiseControlMode.NOISE_CANCELLATION, true, 3)
-                        else -> Triple(NoiseControlMode.OFF, false, null)
-                    }
-                    latestAncModes[addr.uppercase()] = mode
-                    latestAncAdaptive[addr.uppercase()] = isAdaptive
-                    refreshQuickControls(addr.uppercase())
-                    notifyAirpodsNoiseMode(addr, mode, isAdaptive)
-                    val context = currentApplicationOrNull() ?: statusReceiverContext
-                    if (context != null) {
-                        dispatchAncSelect(context, addr, mode, isAdaptive, subMode)
-                    }
-                    result = null
-                } else if (feat == 32 && isSupportedAddress(addr)) {
-                    val enabled = value == 1
-                    latestWearDetection[addr.uppercase()] = enabled
-                    refreshQuickControls(addr.uppercase())
-                    val context = currentApplicationOrNull() ?: statusReceiverContext
-                    if (context != null) {
-                        val dev = bluetoothDevice(addr)
-                        val route = resolveHuaweiDeviceRoute(addr, dev?.name ?: dev?.alias)
-                        dev?.let {
-                            sendControl(context, HuaweiPodsAction.ACTION_HUAWEI_WEAR_DETECTION_SET, it, route) {
-                                putExtra(HuaweiPodsAction.EXTRA_HUAWEI_WEAR_DETECTION_ENABLED, enabled)
-                            }
-                        }
-                    }
-                    result = null
-                } else if (feat == 4096 && isSupportedAddress(addr)) {
-                    val enabled = value == 1
-                    latestLowLatency[addr.uppercase()] = enabled
-                    refreshQuickControls(addr.uppercase())
-                    val context = currentApplicationOrNull() ?: statusReceiverContext
-                    if (context != null) {
-                        val dev = bluetoothDevice(addr)
-                        val route = resolveHuaweiDeviceRoute(addr, dev?.name ?: dev?.alias)
-                        dev?.let { requestLowLatency(context, it, route, enabled) }
-                    }
-                    result = null
-                }
+                if (handleExtendFeatureWrite(addr, feat, value)) result = null
             }
-        }.onFailure { Log.w(TAG, "OplusBluetoothAdapterWrapper.W hook unavailable", it) }
+        }
     }
 
     private fun hookOplusBluetoothDevice() {
@@ -488,47 +655,10 @@ object ColorOsMyDevicesHook : HookContext() {
                 Int::class.javaPrimitiveType!!,
             )
             hookBefore(method) {
-                val device = extractDevice(instance)
+                val device = extractDevice(instance) ?: return@hookBefore
                 val featureId = args.firstOrNull() as? Int ?: return@hookBefore
                 val value = args.getOrNull(1) as? Int ?: return@hookBefore
-                if (device != null && featureId == 4 && isSupportedDevice(device)) {
-                    val (mode, isAdaptive, subMode) = when (value) {
-                        1 -> Triple(NoiseControlMode.OFF, false, null)
-                        2 -> Triple(NoiseControlMode.NOISE_CANCELLATION, false, null)
-                        3 -> Triple(NoiseControlMode.TRANSPARENCY, false, null)
-                        4 -> Triple(NoiseControlMode.NOISE_CANCELLATION, true, 3)
-                        else -> Triple(NoiseControlMode.OFF, false, null)
-                    }
-                    latestAncModes[device.address.uppercase()] = mode
-                    latestAncAdaptive[device.address.uppercase()] = isAdaptive
-                    refreshQuickControls(device.address.uppercase())
-                    notifyAirpodsNoiseMode(device.address, mode, isAdaptive)
-                    val context = currentApplicationOrNull() ?: statusReceiverContext
-                    if (context != null) {
-                        dispatchAncSelect(context, device.address, mode, isAdaptive, subMode)
-                    }
-                    result = true
-                } else if (device != null && featureId == 32 && isSupportedDevice(device)) {
-                    val enabled = value == 1
-                    latestWearDetection[device.address.uppercase()] = enabled
-                    refreshQuickControls(device.address.uppercase())
-                    val context = currentApplicationOrNull() ?: statusReceiverContext
-                    if (context != null) {
-                        val route = resolveHuaweiDeviceRoute(device.address, device.name ?: device.alias)
-                        sendControl(context, HuaweiPodsAction.ACTION_HUAWEI_WEAR_DETECTION_SET, device, route) {
-                            putExtra(HuaweiPodsAction.EXTRA_HUAWEI_WEAR_DETECTION_ENABLED, enabled)
-                        }
-                    }
-                    result = true
-                } else if (device != null && featureId == 4096 && isSupportedDevice(device)) {
-                    val enabled = value == 1
-                    latestLowLatency[device.address.uppercase()] = enabled
-                    refreshQuickControls(device.address.uppercase())
-                    val context = currentApplicationOrNull() ?: statusReceiverContext
-                    if (context != null) {
-                        val route = resolveHuaweiDeviceRoute(device.address, device.name ?: device.alias)
-                        requestLowLatency(context, device, route, enabled)
-                    }
+                if (handleExtendFeatureWrite(device.address, featureId, value)) {
                     result = true
                 }
             }
@@ -626,140 +756,207 @@ object ColorOsMyDevicesHook : HookContext() {
     }
 
     private fun hookIconHandler() {
+        // COS 17.0.1 IconHandler (aa.gF) + AirpodsIconHelper
+        runCatching {
+            val gFCls = findClass("aa.gF")
+            runCatching {
+                val bMethod = gFCls.getDeclaredMethod("b", BluetoothDevice::class.java)
+                if (bMethod.returnType == Int::class.javaPrimitiveType) {
+                    hookBefore(bMethod) {
+                        val dev = args.firstOrNull() as? BluetoothDevice ?: return@hookBefore
+                        if (isSupportedDevice(dev)) result = 2001
+                    }
+                }
+            }
+            runCatching {
+                val cMethod = gFCls.getDeclaredMethod("c", BluetoothDevice::class.java, Int::class.javaPrimitiveType!!)
+                if (cMethod.returnType == Int::class.javaPrimitiveType) {
+                    hookBefore(cMethod) {
+                        val dev = args.firstOrNull() as? BluetoothDevice ?: return@hookBefore
+                        if (isSupportedDevice(dev)) result = 2001
+                    }
+                }
+            }
+        }
+
+        runCatching {
+            val helperCls = findClass("com.heytap.mydevices.plugin.airpods.core.AirpodsIconHelper")
+            for (methodName in listOf("getHomeIconUri", "getCapsuleIconUri")) {
+                runCatching {
+                    val m = helperCls.getDeclaredMethod(
+                        methodName,
+                        Int::class.javaPrimitiveType!!,
+                        Boolean::class.javaPrimitiveType!!,
+                    )
+                    hookBefore(m) {
+                        if (hasActiveSupportedDevice()) {
+                            val context = runCatching {
+                                helperCls.getDeclaredField("a").apply { isAccessible = true }.get(instance) as? Context
+                            }.getOrNull() ?: currentApplicationOrNull() ?: statusReceiverContext
+                            if (context != null) {
+                                val uri = ensureSoundcoreImageCached(context)
+                                if (uri != null) result = uri.toString()
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        // COS 16.x fallback IconHandler (aa.EA)
         val cls = runCatching { findClass("aa.EA") }.getOrNull() ?: return
         runCatching {
             val method = cls.getDeclaredMethod("f", BluetoothDevice::class.java)
-            hookBefore(method) {
-                val dev = args.firstOrNull() as? BluetoothDevice ?: return@hookBefore
-                if (isSupportedDevice(dev)) result = 2001
+            if (method.returnType == Int::class.javaPrimitiveType) {
+                hookBefore(method) {
+                    val dev = args.firstOrNull() as? BluetoothDevice ?: return@hookBefore
+                    if (isSupportedDevice(dev)) result = 2001
+                }
             }
-        }.onFailure { Log.w(TAG, "IconHandler.f hook unavailable", it) }
+        }
 
         runCatching {
             val method = cls.getDeclaredMethod("d", Int::class.javaPrimitiveType!!, BluetoothDevice::class.java)
-            hookBefore(method) {
-                val dev = args.getOrNull(1) as? BluetoothDevice ?: return@hookBefore
-                if (isSupportedDevice(dev)) {
-                    val context = runCatching {
-                        cls.getDeclaredField("a").apply { isAccessible = true }.get(instance) as? Context
-                    }.getOrNull() ?: currentApplicationOrNull() ?: statusReceiverContext
-                    if (context != null) {
-                        val uri = ensureSoundcoreImageCached(context)
-                        if (uri != null) result = uri.toString()
+            if (method.returnType == String::class.java) {
+                hookBefore(method) {
+                    val dev = args.getOrNull(1) as? BluetoothDevice ?: return@hookBefore
+                    if (isSupportedDevice(dev)) {
+                        val context = runCatching {
+                            cls.getDeclaredField("a").apply { isAccessible = true }.get(instance) as? Context
+                        }.getOrNull() ?: currentApplicationOrNull() ?: statusReceiverContext
+                        if (context != null) {
+                            val uri = ensureSoundcoreImageCached(context)
+                            if (uri != null) result = uri.toString()
+                        }
                     }
                 }
             }
-        }.onFailure { Log.w(TAG, "IconHandler.d hook unavailable", it) }
+        }
 
         runCatching {
             val methodA = cls.getDeclaredMethod("a", Int::class.javaPrimitiveType!!, Boolean::class.javaPrimitiveType!!)
-            hookBefore(methodA) {
-                if (hasActiveSupportedDevice()) {
-                    val context = runCatching {
-                        cls.getDeclaredField("a").apply { isAccessible = true }.get(instance) as? Context
-                    }.getOrNull() ?: currentApplicationOrNull() ?: statusReceiverContext
-                    if (context != null) {
-                        val uri = ensureSoundcoreImageCached(context)
-                        if (uri != null) result = uri.toString()
+            if (methodA.returnType == String::class.java) {
+                hookBefore(methodA) {
+                    if (hasActiveSupportedDevice()) {
+                        val context = runCatching {
+                            cls.getDeclaredField("a").apply { isAccessible = true }.get(instance) as? Context
+                        }.getOrNull() ?: currentApplicationOrNull() ?: statusReceiverContext
+                        if (context != null) {
+                            val uri = ensureSoundcoreImageCached(context)
+                            if (uri != null) result = uri.toString()
+                        }
                     }
                 }
             }
-        }.onFailure { Log.w(TAG, "IconHandler.a hook unavailable", it) }
+        }
+    }
+
+    private fun handleBatteryUpdateHook(
+        dev: BluetoothDevice?,
+        iArr: IntArray?,
+        proceed: (BluetoothDevice, IntArray) -> Unit,
+        suppress: () -> Unit,
+    ) {
+        if (dev == null || iArr == null || !isSupportedDevice(dev)) return
+        if (!isDeviceConnected(dev)) {
+            latestBatteries.remove(dev.address.uppercase())
+            return
+        }
+        val isAllInvalid = iArr.isEmpty() || (iArr[0] == -1 && iArr[1] == -1)
+        if (isAllInvalid) {
+            val battery = latestBatteries[dev.address.uppercase()]
+            if (battery != null) {
+                proceed(dev, patchBatteryArray(dev, colorOsTwsBatteryInfo(battery)))
+            } else {
+                suppress()
+            }
+            return
+        }
+        proceed(dev, patchBatteryArray(dev, iArr))
     }
 
     private fun hookBlueToothScannerImpl() {
-        val cls = runCatching { findClass("com.heytap.mydevices.core.device.BlueToothScannerImpl") }.getOrNull() ?: return
+        // COS 17.0.1 AirpodsScanPolicy.onBatteryLevelChanged(BluetoothDevice, int[])
         runCatching {
-            val method = cls.getDeclaredMethod("D", BluetoothDevice::class.java, Int::class.javaPrimitiveType!!)
+            val policyCls = findClass("com.heytap.mydevices.plugin.airpods.core.AirpodsScanPolicy")
+            val method = policyCls.getDeclaredMethod("onBatteryLevelChanged", BluetoothDevice::class.java, IntArray::class.java)
             hookBefore(method) {
-                val dev = args.firstOrNull() as? BluetoothDevice ?: return@hookBefore
-                val inst = instance ?: return@hookBefore
-                if (isSupportedDevice(dev)) {
-                    val i = args.getOrNull(1) as? Int ?: -1
-                    val deviceInfoCls = findClass("com.oplus.mydevices.domain.entities.device.DeviceInfo")
-                    val bMethod = inst.javaClass.getDeclaredMethod("B", BluetoothDevice::class.java, deviceInfoCls, Int::class.javaPrimitiveType!!)
-                    bMethod.isAccessible = true
-                    result = bMethod.invoke(inst, dev, null, i)
-                }
+                handleBatteryUpdateHook(
+                    args.firstOrNull() as? BluetoothDevice,
+                    args.getOrNull(1) as? IntArray,
+                    proceed = { dev, patched -> proceedWithArgs(dev, patched) },
+                    suppress = { result = null },
+                )
             }
-        }.onFailure { Log.w(TAG, "BlueToothScannerImpl.D hook unavailable", it) }
+        }.onFailure { Log.d(TAG, "AirpodsScanPolicy.onBatteryLevelChanged hook unavailable") }
 
+        // COS 16.x BlueToothScannerImpl hooks
         runCatching {
-            val method = cls.getDeclaredMethod("onBatteryLevelChanged", BluetoothDevice::class.java, IntArray::class.java)
-            hookBefore(method) {
-                val dev = args.firstOrNull() as? BluetoothDevice ?: return@hookBefore
-                val iArr = args.getOrNull(1) as? IntArray ?: return@hookBefore
-                if (isSupportedDevice(dev)) {
-                    if (!isDeviceConnected(dev)) {
-                        latestBatteries.remove(dev.address.uppercase())
-                        return@hookBefore
+            val cls = findClass("com.heytap.mydevices.core.device.BlueToothScannerImpl")
+            runCatching {
+                val method = cls.getDeclaredMethod("D", BluetoothDevice::class.java, Int::class.javaPrimitiveType!!)
+                hookBefore(method) {
+                    val dev = args.firstOrNull() as? BluetoothDevice ?: return@hookBefore
+                    val inst = instance ?: return@hookBefore
+                    if (isSupportedDevice(dev)) {
+                        val i = args.getOrNull(1) as? Int ?: -1
+                        val deviceInfoCls = findClass("com.oplus.mydevices.domain.entities.device.DeviceInfo")
+                        val bMethod = inst.javaClass.getDeclaredMethod("B", BluetoothDevice::class.java, deviceInfoCls, Int::class.javaPrimitiveType!!)
+                        bMethod.isAccessible = true
+                        result = bMethod.invoke(inst, dev, null, i)
                     }
-                    val isAllInvalid = iArr.isEmpty() || (iArr[0] == -1 && iArr[1] == -1)
-                    if (isAllInvalid) {
-                        val battery = latestBatteries[dev.address.uppercase()]
-                        if (battery != null) {
-                            proceedWithArgs(dev, patchBatteryArray(dev, colorOsTwsBatteryInfo(battery)))
-                        } else {
-                            result = null // suppress clearing while connected and awaiting first packet
-                        }
-                        return@hookBefore
-                    }
-                    proceedWithArgs(dev, patchBatteryArray(dev, iArr))
                 }
             }
-        }.onFailure { Log.w(TAG, "BlueToothScannerImpl.onBatteryLevelChanged hook unavailable", it) }
+            runCatching {
+                val method = cls.getDeclaredMethod("onBatteryLevelChanged", BluetoothDevice::class.java, IntArray::class.java)
+                hookBefore(method) {
+                    handleBatteryUpdateHook(
+                        args.firstOrNull() as? BluetoothDevice,
+                        args.getOrNull(1) as? IntArray,
+                        proceed = { dev, patched -> proceedWithArgs(dev, patched) },
+                        suppress = { result = null },
+                    )
+                }
+            }
+        }
 
-        runCatching {
-            val obsCls = findClass("com.heytap.mydevices.core.bluetooth.AirpodsStatusObserver")
-            val method = obsCls.getDeclaredMethod("notifyBatteryLevelChanged", BluetoothDevice::class.java, IntArray::class.java).apply { isAccessible = true }
-            hookBefore(method) {
-                val dev = args.firstOrNull() as? BluetoothDevice ?: return@hookBefore
-                val iArr = args.getOrNull(1) as? IntArray ?: return@hookBefore
-                if (isSupportedDevice(dev)) {
-                    if (!isDeviceConnected(dev)) {
-                        latestBatteries.remove(dev.address.uppercase())
-                        return@hookBefore
-                    }
-                    val isAllInvalid = iArr.isEmpty() || (iArr[0] == -1 && iArr[1] == -1)
-                    if (isAllInvalid) {
-                        val battery = latestBatteries[dev.address.uppercase()]
-                        if (battery != null) {
-                            proceedWithArgs(dev, patchBatteryArray(dev, colorOsTwsBatteryInfo(battery)))
-                        } else {
-                            result = null // suppress invalid battery update while connected
-                        }
-                        return@hookBefore
-                    }
-                    proceedWithArgs(dev, patchBatteryArray(dev, iArr))
+        // Battery level observers across COS 17.0.1 (BluetoothStatusObserver) & COS 16 (AirpodsStatusObserver)
+        for (obsName in listOf(
+            "com.heytap.mydevices.common.bluetooth.BluetoothStatusObserver",
+            "com.heytap.mydevices.core.bluetooth.AirpodsStatusObserver",
+        )) {
+            runCatching {
+                val obsCls = findClass(obsName)
+                val method = obsCls.getDeclaredMethod("notifyBatteryLevelChanged", BluetoothDevice::class.java, IntArray::class.java).apply { isAccessible = true }
+                hookBefore(method) {
+                    handleBatteryUpdateHook(
+                        args.firstOrNull() as? BluetoothDevice,
+                        args.getOrNull(1) as? IntArray,
+                        proceed = { dev, patched -> proceedWithArgs(dev, patched) },
+                        suppress = { result = null },
+                    )
                 }
             }
-        }.onFailure { Log.w(TAG, "AirpodsStatusObserver.notifyBatteryLevelChanged hook unavailable", it) }
+        }
 
-        runCatching {
-            val dataCls = findClass("com.oplus.mydevices.deviceui.devicecard.airpods.AirpodsData")
-            val method = dataCls.getDeclaredMethod("onBatteryLevelChanged", BluetoothDevice::class.java, IntArray::class.java)
-            hookBefore(method) {
-                val dev = args.firstOrNull() as? BluetoothDevice ?: return@hookBefore
-                val iArr = args.getOrNull(1) as? IntArray ?: return@hookBefore
-                if (isSupportedDevice(dev)) {
-                    if (!isDeviceConnected(dev)) {
-                        latestBatteries.remove(dev.address.uppercase())
-                        return@hookBefore
-                    }
-                    val isAllInvalid = iArr.isEmpty() || (iArr[0] == -1 && iArr[1] == -1)
-                    if (isAllInvalid) {
-                        val battery = latestBatteries[dev.address.uppercase()]
-                        if (battery != null) {
-                            proceedWithArgs(dev, patchBatteryArray(dev, colorOsTwsBatteryInfo(battery)))
-                        } else {
-                            result = null // suppress invalid battery update while connected
-                        }
-                        return@hookBefore
-                    }
-                    proceedWithArgs(dev, patchBatteryArray(dev, iArr))
+        // AirpodsData battery listener across COS 17.0.1 & COS 16
+        for (dataName in listOf(
+            "com.heytap.mydevices.plugin.airpods.data.AirpodsData",
+            "com.oplus.mydevices.deviceui.devicecard.airpods.AirpodsData",
+        )) {
+            runCatching {
+                val dataCls = findClass(dataName)
+                val method = dataCls.getDeclaredMethod("onBatteryLevelChanged", BluetoothDevice::class.java, IntArray::class.java)
+                hookBefore(method) {
+                    handleBatteryUpdateHook(
+                        args.firstOrNull() as? BluetoothDevice,
+                        args.getOrNull(1) as? IntArray,
+                        proceed = { dev, patched -> proceedWithArgs(dev, patched) },
+                        suppress = { result = null },
+                    )
                 }
             }
-        }.onFailure { Log.w(TAG, "AirpodsData.onBatteryLevelChanged hook unavailable", it) }
+        }
     }
 
     private fun patchBatteryArray(dev: BluetoothDevice, iArr: IntArray): IntArray {
@@ -995,9 +1192,105 @@ object ColorOsMyDevicesHook : HookContext() {
                 }
             }.onFailure { Log.w(TAG, "AirpodsData.d hook unavailable", it) }
         }
+
+        // COS 17.0.1 AirpodsDetailPreferencesFragment sets the detail panel hero image on BlueToothCardView.g(Drawable).
+        runCatching {
+            val cardCls = findClass("com.oplus.mydevices.bluetooth.BlueToothCardView")
+            val gMethod = cardCls.getDeclaredMethod("g", Drawable::class.java).apply { isAccessible = true }
+            val nameField = runCatching { cardCls.getDeclaredField("a").apply { isAccessible = true } }.getOrNull()
+            fun findImageViewWithBackground(root: View, targetBg: Drawable): ImageView? {
+                if (root is ImageView && root.background === targetBg) return root
+                if (root is ViewGroup) {
+                    for (idx in 0 until root.childCount) {
+                        findImageViewWithBackground(root.getChildAt(idx), targetBg)?.let { return it }
+                    }
+                }
+                return null
+            }
+            fun isSupportedCardName(cardName: String?): Boolean {
+                if (!cardName.isNullOrBlank()) {
+                    if (SoundcoreDeviceIdentifier.isLiberty4Nc(cardName) ||
+                        SoundcoreDeviceIdentifier.isSoundcoreName(cardName) ||
+                        resolveHuaweiDeviceRoute(null, cardName).isSupported
+                    ) {
+                        return true
+                    }
+                    val bondedMatch = runCatching {
+                        BluetoothAdapter.getDefaultAdapter()?.bondedDevices?.any { dev ->
+                            isSupportedDevice(dev) && cardName.equals(dev.alias ?: dev.name, ignoreCase = true)
+                        } == true
+                    }.getOrDefault(false)
+                    if (bondedMatch) return true
+                }
+                return false
+            }
+            hookAfter(gMethod) {
+                val card = instance as? View ?: return@hookAfter
+                val expectedBg = args.firstOrNull() as? Drawable ?: return@hookAfter
+                val cardName = runCatching { nameField?.get(card) as? String }.getOrNull()
+                if (!isSupportedCardName(cardName)) return@hookAfter
+                val imgView = findImageViewWithBackground(card, expectedBg) ?: return@hookAfter
+                val target = getSoundcoreDrawable(card.context) ?: return@hookAfter
+                imgView.background = null
+                imgView.setImageDrawable(target)
+                imgView.scaleType = ImageView.ScaleType.FIT_CENTER
+            }
+        }.onFailure { Log.w(TAG, "BlueToothCardView.g hero image hook unavailable", it) }
     }
 
     private fun hookAirpodsSettingActivity() {
+        // COS 17.0.1 plugin.airpods.ui.AirpodsSettingActivity
+        runCatching {
+            val cos17ActCls = findClass("com.heytap.mydevices.plugin.airpods.ui.AirpodsSettingActivity")
+            fun settingAddress(inst: Any?): String? {
+                val act = inst as? Activity ?: return null
+                return act.intent?.getStringExtra("address")
+                    ?: (act.intent?.getParcelableExtra("device", BluetoothDevice::class.java) as? BluetoothDevice)?.address
+                    ?: act.intent?.getStringExtra("mac_address")
+                    ?: runCatching {
+                        cos17ActCls.declaredFields.firstOrNull {
+                            it.type == BluetoothDevice::class.java && !Modifier.isStatic(it.modifiers) &&
+                                it.name == "mBluetoothDevice"
+                        }?.apply { isAccessible = true }?.get(inst) as? BluetoothDevice
+                    }.getOrNull()?.address
+                    ?: runCatching {
+                        cos17ActCls.declaredFields.firstOrNull {
+                            it.type == String::class.java && !Modifier.isStatic(it.modifiers) &&
+                                (it.name == "mac" || it.name == "mMac")
+                        }?.apply { isAccessible = true }?.get(inst) as? String
+                    }.getOrNull()
+            }
+            fun applyCos17Poster(inst: Any?) {
+                if (inst == null) return
+                val addr = settingAddress(inst)
+                if (addr != null && !isSupportedAddress(addr)) return
+                val imgView = runCatching {
+                    cos17ActCls.getDeclaredMethod("getImgPoster").apply { isAccessible = true }.invoke(inst) as? ImageView
+                }.getOrNull() ?: return
+                val target = getSoundcoreDrawable(imgView.context) ?: return
+                if (imgView.drawable !== target) {
+                    imgView.background = null
+                    imgView.setImageDrawable(target)
+                    imgView.scaleType = ImageView.ScaleType.FIT_CENTER
+                }
+            }
+            runCatching {
+                val posterMethod = cos17ActCls.getDeclaredMethod("showAirpodsPosterFromDeviceModel", String::class.java).apply {
+                    isAccessible = true
+                }
+                hookAfter(posterMethod) {
+                    applyCos17Poster(instance)
+                }
+            }
+            runCatching {
+                val onResume = cos17ActCls.getDeclaredMethod("onResume")
+                hookAfter(onResume) {
+                    (instance as? Activity)?.let { requestCurrentStatus(it) }
+                    applyCos17Poster(instance)
+                }
+            }
+        }
+
         val actCls = runCatching {
             findClass("com.oplus.mydevices.bluetooth.airpods.AirpodsSettingActivity")
         }.getOrNull() ?: return
@@ -1472,11 +1765,7 @@ object ColorOsMyDevicesHook : HookContext() {
                             toggleWrites.clear()
                             runCatching {
                                 val dev = bluetoothDevice(upper) ?: return@runCatching
-                                val obsCls = findClass("com.heytap.mydevices.core.bluetooth.AirpodsStatusObserver")
-                                val companionField = obsCls.getDeclaredField("Companion").apply { isAccessible = true }
-                                val companion = companionField.get(null)
-                                val instMethod = companion.javaClass.getMethod("getInstance")
-                                val observer = instMethod.invoke(companion)
+                                val (obsCls, observer) = findStatusObserver() ?: return@runCatching
                                 val notifyMethod = obsCls.getDeclaredMethod("notifyBatteryLevelChanged", BluetoothDevice::class.java, IntArray::class.java).apply { isAccessible = true }
                                 notifyMethod.invoke(
                                     observer,
@@ -1585,6 +1874,22 @@ object ColorOsMyDevicesHook : HookContext() {
         }
     }
 
+    private fun findStatusObserver(): Pair<Class<*>, Any>? {
+        for (name in listOf(
+            "com.heytap.mydevices.common.bluetooth.BluetoothStatusObserver",
+            "com.heytap.mydevices.core.bluetooth.AirpodsStatusObserver",
+        )) {
+            val found = runCatching {
+                val obsCls = findClass(name)
+                val companion = obsCls.getDeclaredField("Companion").apply { isAccessible = true }.get(null)
+                val observer = companion.javaClass.getMethod("getInstance").invoke(companion) ?: return@runCatching null
+                obsCls to observer
+            }.getOrNull()
+            if (found != null) return found
+        }
+        return null
+    }
+
     private fun notifyAirpodsBattery(address: String, batteryParams: BatteryParams) {
         runCatching {
             val dev = bluetoothDevice(address) ?: return@runCatching
@@ -1594,13 +1899,9 @@ object ColorOsMyDevicesHook : HookContext() {
                 info[2] = if (prevCase != null && prevCase.isConnected && prevCase.battery > 0) prevCase.battery else 100
                 info[5] = if (prevCase?.isCharging == true) COLOR_OS_CHARGE_CHARGING else COLOR_OS_CHARGE_NOT_CHARGING
             }
-            val obsCls = findClass("com.heytap.mydevices.core.bluetooth.AirpodsStatusObserver")
-            val companionField = obsCls.getDeclaredField("Companion").apply { isAccessible = true }
-            val companion = companionField.get(null)
-            val instMethod = companion.javaClass.getMethod("getInstance")
-            val observer = instMethod.invoke(companion)
+            val (obsCls, observer) = findStatusObserver() ?: return@runCatching
             val notifyMethod = obsCls.getDeclaredMethod("notifyBatteryLevelChanged", BluetoothDevice::class.java, IntArray::class.java).apply { isAccessible = true }
-            Log.i(TAG, "notifyAirpodsBattery dev=$address info=${info.joinToString()}")
+            Log.i(TAG, "notifyAirpodsBattery info=${info.joinToString()}")
             notifyMethod.invoke(observer, dev, info)
         }
     }
@@ -1608,11 +1909,7 @@ object ColorOsMyDevicesHook : HookContext() {
     private fun notifyAirpodsNoiseMode(address: String, mode: NoiseControlMode, isAdaptive: Boolean = false) {
         runCatching {
             val dev = bluetoothDevice(address) ?: return@runCatching
-            val obsCls = findClass("com.heytap.mydevices.core.bluetooth.AirpodsStatusObserver")
-            val companionField = obsCls.getDeclaredField("Companion").apply { isAccessible = true }
-            val companion = companionField.get(null)
-            val instMethod = companion.javaClass.getMethod("getInstance")
-            val observer = instMethod.invoke(companion)
+            val (obsCls, observer) = findStatusObserver() ?: return@runCatching
             val notifyMethod = obsCls.getDeclaredMethod("notifyNoiseModeChanged", BluetoothDevice::class.java, Int::class.javaPrimitiveType!!).apply { isAccessible = true }
             val ancVal = when (mode) {
                 NoiseControlMode.OFF -> 1

@@ -34,6 +34,7 @@ object HuaweiPodsBroadcastTrustPolicy {
     const val PACKAGE_HEYTAP_ACCESSORY = "com.heytap.accessory"
     const val PACKAGE_HEYTAP_MYDEVICES = "com.heytap.mydevices"
     const val PACKAGE_WIRELESS_SETTINGS = "com.oplus.wirelesssettings"
+    const val PACKAGE_SYSTEMUI = "com.android.systemui"
 
     /** 受信任的控制广播发送方（包括应用自身及被 Hook 的 ColorOS 系统组件） */
     private val trustedAppControlSenders = setOf(
@@ -42,6 +43,7 @@ object HuaweiPodsBroadcastTrustPolicy {
         PACKAGE_HEYTAP_ACCESSORY,
         PACKAGE_HEYTAP_MYDEVICES,
         PACKAGE_WIRELESS_SETTINGS,
+        PACKAGE_SYSTEMUI,
     )
 
     /** 受信任的蓝牙底层状态广播发送方（由系统蓝牙进程发往各 UI 与宿主） */

@@ -69,9 +69,11 @@ open class HookEntry : XposedModule() {
                     loadHook("android-settings-device-detail", ColorOsDeviceDetailBatteryHook, classLoader, packageName)
                 "com.oplus.wirelesssettings" ->
                     loadHook("coloros-wirelesssettings", ColorOsWirelessSettingsHook, classLoader, packageName)
-                "com.android.systemui" ->
+                "com.android.systemui" -> {
                     // 控制中心/通知栏的蓝牙卡片是 seedling 数据驱动，先挂探针摸清是谁在写电量文本。
                     loadHook("coloros-systemui", ColorOsSystemUiBatteryHook, classLoader, packageName)
+                    loadHook("coloros-systemui-earphone", ColorOsSystemUiEarphoneHook, classLoader, packageName)
+                }
             }
         } finally {
             strictInstall.set(previousStrict)

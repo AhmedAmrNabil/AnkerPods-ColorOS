@@ -6,6 +6,7 @@ import android.content.Context
 import android.content.Intent
 import android.os.Build
 import java.lang.reflect.Method
+import moe.chenxy.huaweipods.backend.soundcore.SoundcoreDeviceIdentifier
 import moe.chenxy.huaweipods.platform.RomFamily
 import moe.chenxy.huaweipods.platform.RomIntegrationPolicy
 import moe.chenxy.huaweipods.utils.SystemApisUtils.setMetadata
@@ -68,6 +69,7 @@ internal object ColorOsSystemBatteryBridge {
     private const val EXTEND_FEATURE_INTERFACE =
         "com.oplus.bluetooth.common.interfaces.IOplusExtendFeature"
     private const val DEFAULT_TRANSPORT_HFP_AT = 1
+    private const val DEFAULT_TRANSPORT_AIRPOD = 2
     private const val ADAPTER_SERVICE = "com.android.bluetooth.btservice.AdapterService"
 
     @Volatile
@@ -153,14 +155,17 @@ internal object ColorOsSystemBatteryBridge {
         val remote = oplusRemoteDevice(context)
         if (remote != null) {
             runCatching {
-                if (!moe.chenxy.huaweipods.backend.soundcore.SoundcoreDeviceIdentifier.isSoundcoreDevice(device)) {
-                    remote.call(
-                        "setOplusDeviceProtocolTransport",
-                        arrayOf(BluetoothDevice::class.java, Int::class.javaPrimitiveType!!),
-                        device,
-                        remote.transportHfpAt,
-                    )
+                val transport = if (SoundcoreDeviceIdentifier.isSoundcoreDevice(device)) {
+                    remote.transportAirpod
+                } else {
+                    remote.transportHfpAt
                 }
+                remote.call(
+                    "setOplusDeviceProtocolTransport",
+                    arrayOf(BluetoothDevice::class.java, Int::class.javaPrimitiveType!!),
+                    device,
+                    transport,
+                )
                 remote.call(
                     "notifyWearStatusChanged",
                     arrayOf(
@@ -324,14 +329,9 @@ internal object ColorOsSystemBatteryBridge {
 
     private fun notifyAirPodsManager(context: Context, device: BluetoothDevice, info: IntArray) {
         val manager = airPodsManager(context) ?: return
+        // Call updateBatteryInfo first so AirPodsManager.AirPodsDeviceInfo is populated
+        // and AirPodsManager.getBatteryInfo(device) returns real levels instead of all -1.
         runCatching {
-            val method = manager.javaClass.findMethod(
-                "notifyBatteryLevelChanged",
-                BluetoothDevice::class.java,
-                IntArray::class.java,
-            )
-            method.invoke(manager, device, info)
-        }.recoverCatching {
             val method = manager.javaClass.findMethod(
                 "updateBatteryInfo",
                 BluetoothDevice::class.java,
@@ -354,6 +354,13 @@ internal object ColorOsSystemBatteryBridge {
                 info[4],
                 info[5],
             )
+        }.recoverCatching {
+            val method = manager.javaClass.findMethod(
+                "notifyBatteryLevelChanged",
+                BluetoothDevice::class.java,
+                IntArray::class.java,
+            )
+            method.invoke(manager, device, info)
         }.onFailure {
             Log.d(TAG, "AirPodsManager notification failed: ${it.message}")
         }
@@ -386,7 +393,12 @@ internal object ColorOsSystemBatteryBridge {
         }
     }
 
-    private class RemoteDevice(val instance: Any, val type: Class<*>, val transportHfpAt: Int) {
+    private class RemoteDevice(
+        val instance: Any,
+        val type: Class<*>,
+        val transportHfpAt: Int,
+        val transportAirpod: Int,
+    ) {
         private val methods = OptionalVendorMethods(type)
         private val reported = java.util.concurrent.ConcurrentHashMap.newKeySet<String>()
 
@@ -423,9 +435,11 @@ internal object ColorOsSystemBatteryBridge {
             .getMethod("get", featureType)
             .invoke(null, default)
             ?: return@runCatching null
-        val transport = runCatching { remoteType.getField("TRANSPORT_HFP_AT").getInt(null) }
+        val transportHfpAt = runCatching { remoteType.getField("TRANSPORT_HFP_AT").getInt(null) }
             .getOrDefault(DEFAULT_TRANSPORT_HFP_AT)
-        RemoteDevice(instance, remoteType, transport)
+        val transportAirpod = runCatching { remoteType.getField("TRANSPORT_AIRPOD").getInt(null) }
+            .getOrDefault(DEFAULT_TRANSPORT_AIRPOD)
+        RemoteDevice(instance, remoteType, transportHfpAt, transportAirpod)
     }.onFailure {
         if (!remoteDeviceUnavailableLogged) {
             remoteDeviceUnavailableLogged = true

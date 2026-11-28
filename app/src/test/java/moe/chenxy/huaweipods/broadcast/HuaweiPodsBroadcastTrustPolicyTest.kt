@@ -398,4 +398,26 @@ class HuaweiPodsBroadcastTrustPolicyTest {
             assertFalse(HuaweiPodsBroadcastTrustPolicy.shouldAcceptBroadcast(action, "com.random.sender"))
         }
     }
+
+    @Test
+    fun `systemui can send app control actions but not spoof bluetooth state broadcasts`() {
+        assertTrue(
+            HuaweiPodsBroadcastTrustPolicy.shouldAcceptBroadcast(
+                HuaweiPodsAction.ACTION_ANC_SELECT,
+                HuaweiPodsBroadcastTrustPolicy.PACKAGE_SYSTEMUI,
+            ),
+        )
+        assertTrue(
+            HuaweiPodsBroadcastTrustPolicy.shouldAcceptBroadcast(
+                HuaweiPodsAction.ACTION_REFRESH_STATUS,
+                HuaweiPodsBroadcastTrustPolicy.PACKAGE_SYSTEMUI,
+            ),
+        )
+        assertFalse(
+            HuaweiPodsBroadcastTrustPolicy.shouldAcceptMyDevicesStateBroadcast(
+                HuaweiPodsAction.ACTION_PODS_BATTERY_CHANGED,
+                HuaweiPodsBroadcastTrustPolicy.PACKAGE_SYSTEMUI,
+            ),
+        )
+    }
 }

@@ -12,7 +12,6 @@ import android.content.IntentFilter
 import android.os.Bundle
 import android.widget.TextView
 import android.util.Pair
-import java.util.Locale
 import java.util.concurrent.ConcurrentHashMap
 import moe.chenxy.huaweipods.BuildConfig
 import moe.chenxy.huaweipods.backend.soundcore.SoundcoreDeviceIdentifier
@@ -55,7 +54,6 @@ object ColorOsWirelessSettingsHook : HookContext() {
 
     private var statusReceiverContext: Context? = null
     private var statusReceiver: BroadcastReceiver? = null
-    private val latestSummaries = ConcurrentHashMap<String, String>()
     private val latestBatteryArrays = ConcurrentHashMap<String, IntArray>()
     private val knownSupportedAddresses = ConcurrentHashMap.newKeySet<String>()
 
@@ -77,18 +75,16 @@ object ColorOsWirelessSettingsHook : HookContext() {
     override fun onHook() {
         runCatching { hookColorOsBatteryRows(TAG, rewrite) }
             .onFailure { Log.w(TAG, "Bluetooth settings identity hook unavailable", it) }
-        currentApplicationOrNull()?.let { ColorOsBatterySummaryInjector.attach(it, TAG, rewrite) }
+        currentApplicationOrNull()?.let { app ->
+            ColorOsBatterySummaryInjector.attach(app, TAG, rewrite)
+            registerStatusReceiver(app)
+            requestCurrentStatus(app)
+        }
         runCatching { hookActivityLifecycle() }
             .onFailure { Log.w(TAG, "Activity lifecycle hook unavailable", it) }
-        runCatching { hookAirPodsDetection() }
-            .onSuccess { Log.i(TAG, "Bluetooth settings AirPods detection hook installed") }
-            .onFailure { Log.w(TAG, "Bluetooth settings AirPods detection hook unavailable", it) }
         runCatching { hookBatteryInfoReflection() }
             .onSuccess { Log.i(TAG, "Bluetooth settings battery info reflection hook installed") }
             .onFailure { Log.w(TAG, "Bluetooth settings battery info reflection hook unavailable", it) }
-        runCatching { hookConnectionSummary() }
-            .onSuccess { Log.i(TAG, "Bluetooth settings connection summary hook installed") }
-            .onFailure { Log.w(TAG, "Bluetooth settings connection summary hook unavailable", it) }
         runCatching { hookVendorId() }
             .onSuccess { Log.i(TAG, "Bluetooth settings vendor hook installed") }
             .onFailure { Log.w(TAG, "Bluetooth settings vendor hook unavailable", it) }
@@ -116,63 +112,6 @@ object ColorOsWirelessSettingsHook : HookContext() {
         }
     }
 
-    private fun hookAirPodsDetection() {
-        val method = findMethod(BLUETOOTH_NATIVE, "isAirPodsDeviceByReflection", BluetoothDevice::class.java)
-        hookAfter(method) {
-            val device = args.firstOrNull() as? BluetoothDevice ?: return@hookAfter
-            if (isSupportedDevice(device)) {
-                result = true
-            }
-        }
-
-        runCatching {
-            val totalSupportMethod = findMethod(CACHED_BLUETOOTH_DEVICE, "isTotallySupportAirPods", Context::class.java)
-            hookAfter(totalSupportMethod) {
-                val cachedDevice = instance ?: return@hookAfter
-                val device = runCatching {
-                    callMethod(cachedDevice, "getDevice") as? BluetoothDevice
-                        ?: getObjectField(cachedDevice, "mDevice") as? BluetoothDevice
-                }.getOrNull() ?: return@hookAfter
-                if (isSupportedDevice(device)) {
-                    result = true
-                }
-            }
-        }
-
-        runCatching {
-            val featureHMethod = findMethod("com.oplus.wirelesssettings.k", "H")
-            hookAfter(featureHMethod) {
-                result = true
-            }
-        }
-
-        runCatching {
-            val iotKMethod = findMethod("p024e3.AbstractC0431t", "k", String::class.java)
-            hookAfter(iotKMethod) {
-                val name = args.firstOrNull() as? String ?: return@hookAfter
-                if (SoundcoreDeviceIdentifier.isSoundcoreName(name)) {
-                    result = true
-                }
-            }
-        }
-
-        runCatching {
-            val cls = findClass(CACHED_BLUETOOTH_DEVICE)
-            for (m in cls.declaredMethods.filter { it.name == "refreshInfo" }) {
-                hookAfter(m) {
-                    val cachedDevice = instance ?: return@hookAfter
-                    val device = runCatching {
-                        callMethod(cachedDevice, "getDevice") as? BluetoothDevice
-                            ?: getObjectField(cachedDevice, "mDevice") as? BluetoothDevice
-                    }.getOrNull() ?: return@hookAfter
-                    if (isSupportedDevice(device)) {
-                        runCatching { setObjectField(cachedDevice, "mIsAirPods", true) }
-                    }
-                }
-            }
-        }
-    }
-
     private fun isDeviceConnected(device: BluetoothDevice?): Boolean {
         if (device == null) return false
         return runCatching {
@@ -189,90 +128,33 @@ object ColorOsWirelessSettingsHook : HookContext() {
     private fun hookBatteryInfoReflection() {
         val method = findMethod(BLUETOOTH_NATIVE, "getBatteryInfoByReflection", BluetoothDevice::class.java)
         hookAfter(method) {
+            val existing = result as? IntArray
+            val existingValid = existing != null && existing.size >= 6 &&
+                ((existing[0] in 0..100 && existing[3] != COLOR_OS_CHARGE_DISCONNECTED) ||
+                    (existing[1] in 0..100 && existing[4] != COLOR_OS_CHARGE_DISCONNECTED))
+            if (existingValid) return@hookAfter
             val device = args.firstOrNull() as? BluetoothDevice ?: return@hookAfter
-            if (isSupportedDevice(device)) {
-                if (!isDeviceConnected(device)) return@hookAfter
-                val array = latestBatteryArrays[device.address.uppercase()]
-                if (array != null) {
-                    result = array
-                }
-            }
-        }
-    }
-
-    private fun formatSummary(cachedDevice: Any, addr: String): String? {
-        val isConnected = runCatching {
-            val dev = callMethod(cachedDevice, "getDevice") as? BluetoothDevice
-                ?: getObjectField(cachedDevice, "mDevice") as? BluetoothDevice
-            val connectedMethod = cachedDevice.javaClass.methods.firstOrNull { it.name == "isConnected" }
-            (connectedMethod?.invoke(cachedDevice) as? Boolean == true) || (dev != null && isDeviceConnected(dev))
-        }.getOrDefault(false)
-        if (!isConnected) return null
-
-        val summary = latestSummaries[addr]
-            ?: latestBatteryArrays[addr]?.let { arr ->
-                val chinese = Locale.getDefault().language == Locale.CHINESE.language
-                colorOsBatterySummary(
-                    leftBattery = arr[0],
-                    leftConnected = arr[0] >= 0,
-                    rightBattery = arr[1],
-                    rightConnected = arr[1] >= 0,
-                    caseBattery = arr[2],
-                    caseConnected = arr[2] >= 0,
-                    chinese = chinese,
-                )
-            }
-            ?: return null
-        val isActive = runCatching {
-            callMethod(cachedDevice, "isActiveMediaDevice") as? Boolean == true ||
-                callMethod(cachedDevice, "isActiveDeviceA2dp") as? Boolean == true ||
-                callMethod(cachedDevice, "isActiveDeviceHeadset") as? Boolean == true
-        }.getOrDefault(false)
-        val chinese = Locale.getDefault().language == Locale.CHINESE.language
-        return if (isActive) {
-            if (chinese) "使用中，电量：$summary" else "In use. Battery: $summary"
-        } else {
-            if (chinese) "已连接，电量：$summary" else "Connected. Battery: $summary"
-        }
-    }
-
-    private fun hookConnectionSummary() {
-        val cls = findClass(CACHED_BLUETOOTH_DEVICE)
-        val methods = cls.declaredMethods.filter { it.name == "getConnectionSummary" }
-        for (m in methods) {
-            hookAfter(m) {
-                val cachedDevice = instance ?: return@hookAfter
-                val device = runCatching {
-                    callMethod(cachedDevice, "getDevice") as? BluetoothDevice
-                        ?: getObjectField(cachedDevice, "mDevice") as? BluetoothDevice
-                }.getOrNull() ?: return@hookAfter
-                if (!isSupportedDevice(device)) return@hookAfter
+            if (isSupportedDevice(device) && isDeviceConnected(device)) {
                 val addr = device.address.uppercase()
-                val current = result as? String
-                if (current.isNullOrBlank() || (!current.contains("%") && !current.contains("电量"))) {
-                    formatSummary(cachedDevice, addr)?.let { result = it }
-                }
+                (latestBatteryArrays[addr] ?: snapshotBatteryArray(addr))?.let { result = it }
             }
         }
+    }
 
-        runCatching {
-            val baseCls = findClass("com.oplus.settingslib.bluetooth.b")
-            for (m in baseCls.declaredMethods.filter { it.name in setOf("getOplusTwsSummary", "getSummaryForOplus") }) {
-                hookAfter(m) {
-                    val cachedDevice = instance ?: return@hookAfter
-                    val device = runCatching {
-                        callMethod(cachedDevice, "getDevice") as? BluetoothDevice
-                            ?: getObjectField(cachedDevice, "mDevice") as? BluetoothDevice
-                    }.getOrNull() ?: return@hookAfter
-                    if (!isSupportedDevice(device)) return@hookAfter
-                    val addr = device.address.uppercase()
-                    val current = result as? String
-                    if (current.isNullOrBlank() || (!current.contains("%") && !current.contains("电量"))) {
-                        formatSummary(cachedDevice, addr)?.let { result = it }
-                    }
-                }
-            }
-        }
+    private fun snapshotBatteryArray(address: String): IntArray? {
+        val ctx = statusReceiverContext ?: currentApplicationOrNull() ?: return null
+        val pod = ColorOsBatterySnapshot.loadAll(ctx)
+            .firstOrNull { it.address.equals(address, ignoreCase = true) }
+            ?: return null
+        fun chargeVal(conn: Boolean) = if (conn) COLOR_OS_CHARGE_NOT_CHARGING else COLOR_OS_CHARGE_DISCONNECTED
+        return intArrayOf(
+            if (pod.leftConnected) pod.left.coerceIn(0, 100) else COLOR_OS_BATTERY_UNKNOWN,
+            if (pod.rightConnected) pod.right.coerceIn(0, 100) else COLOR_OS_BATTERY_UNKNOWN,
+            if (pod.caseConnected) pod.case.coerceIn(0, 100) else COLOR_OS_BATTERY_UNKNOWN,
+            chargeVal(pod.leftConnected),
+            chargeVal(pod.rightConnected),
+            chargeVal(pod.caseConnected),
+        )
     }
 
     /**
@@ -438,7 +320,6 @@ object ColorOsWirelessSettingsHook : HookContext() {
         }
         statusReceiver = null
         statusReceiverContext = null
-        latestSummaries.clear()
         latestBatteryArrays.clear()
         knownSupportedAddresses.clear()
     }
@@ -463,7 +344,6 @@ object ColorOsWirelessSettingsHook : HookContext() {
                 knownSupportedAddresses.add(address)
                 if (action == HuaweiPodsAction.ACTION_PODS_DISCONNECTED || action == BluetoothDevice.ACTION_ACL_DISCONNECTED) {
                     latestBatteryArrays.remove(address)
-                    latestSummaries.remove(address)
                     return
                 }
                 if (action == HuaweiPodsAction.ACTION_PODS_BATTERY_CHANGED) {
@@ -476,19 +356,6 @@ object ColorOsWirelessSettingsHook : HookContext() {
                     val caseBattery = received.getIntExtra("case_battery", 0)
                     val caseConnected = received.getBooleanExtra("case_connected", false)
                     val caseCharging = received.getBooleanExtra("case_charging", false)
-
-                    val summary = colorOsBatterySummary(
-                        leftBattery = leftBattery,
-                        leftConnected = leftConnected,
-                        rightBattery = rightBattery,
-                        rightConnected = rightConnected,
-                        caseBattery = caseBattery,
-                        caseConnected = caseConnected,
-                        chinese = Locale.getDefault().language == Locale.CHINESE.language,
-                    )
-                    if (summary != null) {
-                        latestSummaries[address] = summary
-                    }
 
                     fun chargeVal(conn: Boolean, chg: Boolean) = when {
                         !conn -> COLOR_OS_CHARGE_DISCONNECTED

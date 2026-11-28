@@ -28,6 +28,7 @@ import moe.chenxy.huaweipods.BottomPopupSessions
 import moe.chenxy.huaweipods.BuildConfig
 import moe.chenxy.huaweipods.backend.EarbudBackend
 import moe.chenxy.huaweipods.backend.EarbudState
+import moe.chenxy.huaweipods.broadcast.HuaweiPodsBroadcastTrustPolicy
 import moe.chenxy.huaweipods.broadcast.sendHeadsetAppBroadcast
 import moe.chenxy.huaweipods.config.ConfigManager
 import moe.chenxy.huaweipods.config.LowLatencyPrefs
@@ -153,6 +154,29 @@ object SoundcoreBackend : EarbudBackend {
                         sendRequestState(force = true)
                     }
                 }
+                HuaweiPodsAction.ACTION_SOUNDCORE_BUTTON_SET -> {
+                    if (!HuaweiPodsBroadcastTrustPolicy.isTrustedAppControlSender(sentFromPackage)) {
+                        Log.w(TAG, "Rejected soundcore button set from untrusted sender")
+                        return
+                    }
+                    val slot = SoundcoreButtonSlot.fromKey(
+                        receivedIntent.getStringExtra(SoundcoreButtonConfiguration.EXTRA_SLOT),
+                    ) ?: return
+                    val action = SoundcoreButtonAction.fromExtra(
+                        receivedIntent.getStringExtra(SoundcoreButtonConfiguration.EXTRA_ACTION),
+                    ) ?: return
+                    setButtonAction(slot, action)
+                }
+                HuaweiPodsAction.ACTION_SOUNDCORE_BUTTON_RESET -> {
+                    if (!HuaweiPodsBroadcastTrustPolicy.isTrustedAppControlSender(sentFromPackage)) {
+                        Log.w(TAG, "Rejected soundcore button reset from untrusted sender")
+                        return
+                    }
+                    resetButtonConfiguration()
+                }
+                HuaweiPodsAction.ACTION_SOUNDCORE_BUTTON_REFRESH -> {
+                    refreshButtonConfiguration()
+                }
                 HuaweiPodsAction.ACTION_REFRESH_STATUS,
                 HuaweiPodsAction.ACTION_PODS_UI_INIT -> {
                     Log.i(TAG, "Received $action: refreshing status and polling earbud state")
@@ -171,6 +195,7 @@ object SoundcoreBackend : EarbudBackend {
                     sendAncLevel(effectiveLevel)
                     SoundcoreStateManager.gamingMode?.let { sendLowLatency(it) }
                     SoundcoreStateManager.wearDetection?.let { sendWearDetection(it) }
+                    SoundcoreStateManager.buttonConfig?.let { sendButtonConfiguration(it) }
                     sendRequestState()
                 }
             }
@@ -204,6 +229,7 @@ object SoundcoreBackend : EarbudBackend {
             val gen = if (newSession) sessionGenerationRef.incrementAndGet() else sessionGenerationRef.get()
             if (newSession) {
                 bottomPopupSessionId = UUID.randomUUID().toString()
+                SoundcoreStateManager.buttonConfig = null
             }
             // Do not allow duplicate connect() calls for an active session to upgrade restore -> auto-show.
             bottomPopupAutoShowPolicy.beginSession(gen, isSessionRestore)
@@ -392,13 +418,15 @@ object SoundcoreBackend : EarbudBackend {
 
                     val gamingMode = SoundcoreStateManager.gamingMode
                     val wearDetection = SoundcoreStateManager.wearDetection
-                    Log.i(TAG, "Soundcore state update received ($activeModel): L=${battery.left?.battery}% R=${battery.right?.battery}% Case=${battery.case?.battery}% ANC=$ancMode Sub=$ancSubMode Adaptive=$isAdaptive Gaming=$gamingMode Wear=$wearDetection (isPending=$isPending)")
+                    val buttonConfig = SoundcoreStateManager.buttonConfig
+                    Log.i(TAG, "Soundcore state update received ($activeModel): L=${battery.left?.battery}% R=${battery.right?.battery}% Case=${battery.case?.battery}% ANC=$ancMode Sub=$ancSubMode Adaptive=$isAdaptive Gaming=$gamingMode Wear=$wearDetection Buttons=${buttonConfig?.slots?.size ?: 0} (isPending=$isPending)")
                     _state.update {
                         it.copy(
                             battery = battery,
                             ancMode = ancMode,
                             ancSubMode = ancSubMode ?: it.ancSubMode,
                             isAdaptiveAnc = isAdaptive,
+                            soundcoreButtonConfig = buttonConfig ?: it.soundcoreButtonConfig,
                         )
                     }
                     saveCachedManualAncLevel(device.address, SoundcoreStateManager.cachedManualAncLevel)
@@ -414,6 +442,7 @@ object SoundcoreBackend : EarbudBackend {
                         }
                     }
                     wearDetection?.let { sendWearDetection(it) }
+                    buttonConfig?.let { sendButtonConfiguration(it) }
                     MiuiStrongToastUtil.showPodsNotificationByMiuiBt(context, battery, device)
                     maybeShowBottomPopup(context, device)
                 }
@@ -480,6 +509,14 @@ object SoundcoreBackend : EarbudBackend {
                     sendLdac(ldacEnabled)
                     Log.i(TAG, "Soundcore LDAC state received: enabled=$ldacEnabled")
                 }
+            }
+            SoundcorePacket.CMD_SET_BUTTON_ACTION,
+            SoundcorePacket.CMD_SET_BUTTON_ENABLED -> {
+                Log.i(TAG, "Soundcore button command confirmed cmd=0x${packet.command.toString(16)}")
+            }
+            SoundcorePacket.CMD_RESET_BUTTONS -> {
+                Log.i(TAG, "Soundcore button reset confirmed; requesting state refresh")
+                sendRequestState(force = true)
             }
         }
     }
@@ -740,6 +777,79 @@ object SoundcoreBackend : EarbudBackend {
         sendExternalBroadcast(ctx, HuaweiPodsAction.ACTION_HUAWEI_WEAR_DETECTION_CHANGED, fill)
     }
 
+    fun currentButtonConfiguration(): SoundcoreButtonConfiguration? = SoundcoreStateManager.buttonConfig
+
+    fun setButtonAction(
+        side: SoundcoreButtonSide,
+        pressKind: SoundcoreButtonPressKind,
+        action: SoundcoreButtonAction,
+    ): Boolean = setButtonAction(SoundcoreButtonSlot.forSideAndKind(side, pressKind), action)
+
+    fun setButtonAction(
+        slot: SoundcoreButtonSlot,
+        action: SoundcoreButtonAction,
+    ): Boolean {
+        val current = SoundcoreStateManager.buttonConfig ?: run {
+            sendRequestState(force = true)
+            return false
+        }
+        val mutation = current.withAction(slot, action) ?: return false
+        val packets = SoundcorePacket.buildButtonWritePackets(mutation.writes)
+        var allSucceeded = true
+        packets.forEach { packet ->
+            val hexBytes = packet.joinToString(" ") { "%02X".format(it) }
+            Log.i(TAG, ">>> SENDING CONTROL [SetButton]: slot=${slot.key} action=${action.extraName} | bytes=[$hexBytes]")
+            if (!sendRawPacket(packet)) {
+                allSucceeded = false
+            }
+        }
+        if (allSucceeded) {
+            SoundcoreStateManager.buttonConfig = mutation.updatedConfig
+            _state.update { it.copy(soundcoreButtonConfig = mutation.updatedConfig) }
+        }
+        val snapshot = if (allSucceeded) mutation.updatedConfig else current
+        sendButtonConfiguration(snapshot, writeSuccess = allSucceeded)
+        if (allSucceeded) {
+            sendRequestState(force = true)
+        }
+        return allSucceeded
+    }
+
+    fun resetButtonConfiguration(): Boolean {
+        val packet = SoundcorePacket.buildResetButtonConfigPacket()
+        val hexBytes = packet.joinToString(" ") { "%02X".format(it) }
+        Log.i(TAG, ">>> SENDING CONTROL [ResetButtons]: bytes=[$hexBytes]")
+        val success = sendRawPacket(packet)
+        if (success) {
+            sendRequestState(force = true)
+        } else {
+            SoundcoreStateManager.buttonConfig?.let { sendButtonConfiguration(it, writeSuccess = false) }
+        }
+        return success
+    }
+
+    fun refreshButtonConfiguration() {
+        val current = SoundcoreStateManager.buttonConfig
+        if (current != null) {
+            sendButtonConfiguration(current)
+        } else {
+            sendRequestState(force = true)
+        }
+    }
+
+    private fun sendButtonConfiguration(
+        config: SoundcoreButtonConfiguration,
+        writeSuccess: Boolean? = null,
+    ) {
+        val ctx = appContext ?: return
+        val fill: Intent.() -> Unit = {
+            config.writeToIntent(this)
+            writeSuccess?.let { putExtra(SoundcoreButtonConfiguration.EXTRA_WRITE_SUCCESS, it) }
+        }
+        sendAppBroadcast(ctx, HuaweiPodsAction.ACTION_SOUNDCORE_BUTTON_CHANGED, fill)
+        sendExternalBroadcast(ctx, HuaweiPodsAction.ACTION_SOUNDCORE_BUTTON_CHANGED, fill)
+    }
+
     @Volatile
     private var lastRequestStateTime = 0L
 
@@ -782,6 +892,9 @@ object SoundcoreBackend : EarbudBackend {
             addHuaweiPodsAction(HuaweiPodsAction.ACTION_HUAWEI_LOW_LATENCY_SET)
             addHuaweiPodsAction(HuaweiPodsAction.ACTION_HUAWEI_WEAR_DETECTION_SET)
             addHuaweiPodsAction(HuaweiPodsAction.ACTION_HUAWEI_WEAR_DETECTION_REFRESH)
+            addHuaweiPodsAction(HuaweiPodsAction.ACTION_SOUNDCORE_BUTTON_SET)
+            addHuaweiPodsAction(HuaweiPodsAction.ACTION_SOUNDCORE_BUTTON_RESET)
+            addHuaweiPodsAction(HuaweiPodsAction.ACTION_SOUNDCORE_BUTTON_REFRESH)
         }
         runCatching {
             context.registerReceiver(controlReceiver, filter, Context.RECEIVER_EXPORTED)

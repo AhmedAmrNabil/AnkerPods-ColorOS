@@ -313,4 +313,14 @@
     <string name="home_info_device_model">Device model</string>
     <string name="home_value_unknown">Unknown</string>
     <string name="coloros_popup_done">Done</string>
+    <string name="soundcore_gesture_single_tap_section">Single tap</string>
+    <string name="soundcore_gesture_left_tap">Left earbud tap</string>
+    <string name="soundcore_gesture_right_tap">Right earbud tap</string>
+    <string name="soundcore_gesture_action_volume_up">Volume up</string>
+    <string name="soundcore_gesture_action_volume_down">Volume down</string>
+    <string name="soundcore_gesture_action_ambient_mode">Ambient mode</string>
+    <string name="soundcore_gesture_unconfirmed">Waiting for Bluetooth sync…</string>
+    <string name="soundcore_gesture_reset">Reset button controls</string>
+    <string name="soundcore_gesture_reset_summary">Restore default tap, double-tap, and hold actions</string>
+    <string name="soundcore_gesture_send_failed">Could not send the button setting. Check the connection and try again.</string>
 </resources>

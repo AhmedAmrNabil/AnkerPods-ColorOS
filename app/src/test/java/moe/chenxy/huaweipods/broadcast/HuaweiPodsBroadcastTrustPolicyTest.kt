@@ -420,4 +420,34 @@ class HuaweiPodsBroadcastTrustPolicyTest {
             ),
         )
     }
+
+    @Test
+    fun `soundcore button control and state actions stay in strict domains`() {
+        listOf(
+            HuaweiPodsAction.ACTION_SOUNDCORE_BUTTON_SET,
+            HuaweiPodsAction.ACTION_SOUNDCORE_BUTTON_RESET,
+            HuaweiPodsAction.ACTION_SOUNDCORE_BUTTON_REFRESH,
+        ).forEach { action ->
+            assertEquals(BroadcastActionDomain.APP_CONTROL, HuaweiPodsBroadcastTrustPolicy.resolveDomain(action))
+            assertTrue(HuaweiPodsBroadcastTrustPolicy.shouldAcceptBroadcast(action, HuaweiPodsBroadcastTrustPolicy.PACKAGE_APP))
+            assertFalse(HuaweiPodsBroadcastTrustPolicy.shouldAcceptBroadcast(action, "com.random.sender"))
+            assertFalse(HuaweiPodsBroadcastTrustPolicy.shouldAcceptBroadcast(action, null))
+        }
+        assertEquals(
+            BroadcastActionDomain.BLUETOOTH_STATE,
+            HuaweiPodsBroadcastTrustPolicy.resolveDomain(HuaweiPodsAction.ACTION_SOUNDCORE_BUTTON_CHANGED),
+        )
+        assertTrue(
+            HuaweiPodsBroadcastTrustPolicy.shouldAcceptBroadcast(
+                HuaweiPodsAction.ACTION_SOUNDCORE_BUTTON_CHANGED,
+                HuaweiPodsBroadcastTrustPolicy.PACKAGE_BLUETOOTH,
+            ),
+        )
+        assertFalse(
+            HuaweiPodsBroadcastTrustPolicy.shouldAcceptBroadcast(
+                HuaweiPodsAction.ACTION_SOUNDCORE_BUTTON_CHANGED,
+                "com.random.sender",
+            ),
+        )
+    }
 }

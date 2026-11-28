@@ -41,6 +41,7 @@ data class HuaweiDeviceCapabilities(
     val supportsSoundcoreAnc: Boolean = false,
     val supportsSurroundSound: Boolean = false,
     val supportsLdac: Boolean = false,
+    val supportsSoundcoreButtons: Boolean = false,
     val hasChargingCase: Boolean = false,
     val usesReportedEarbudAvailability: Boolean = false,
 )
@@ -237,6 +238,7 @@ private val routeCapabilities = linkedMapOf(
         supportsWindNoiseReduction = true,
         supportsSurroundSound = true,
         supportsLdac = true,
+        supportsSoundcoreButtons = true,
         hasChargingCase = true,
     ),
     HuaweiDeviceRoute.SOUNDCORE_LIBERTY_3_PRO to HuaweiDeviceCapabilities(
@@ -249,6 +251,7 @@ private val routeCapabilities = linkedMapOf(
         supportsSoundcoreAnc = true,
         supportsLowLatencyControl = false,
         supportsWearDetection = true,
+        supportsSoundcoreButtons = true,
         hasChargingCase = true,
     ),
 )
@@ -342,6 +345,9 @@ val HuaweiDeviceRoute.supportsSurroundSound: Boolean
 
 val HuaweiDeviceRoute.supportsLdac: Boolean
     get() = capabilities?.supportsLdac == true
+
+val HuaweiDeviceRoute.supportsSoundcoreButtons: Boolean
+    get() = capabilities?.supportsSoundcoreButtons == true
 
 val HuaweiDeviceRoute.hasChargingCase: Boolean
     get() = capabilities?.hasChargingCase == true

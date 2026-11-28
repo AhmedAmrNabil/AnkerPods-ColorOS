@@ -68,6 +68,7 @@ import moe.chenxy.huaweipods.ui.components.FreeArcControls
 import moe.chenxy.huaweipods.ui.components.HuaweiGestureControls
 import moe.chenxy.huaweipods.ui.components.LowLatencyControl
 import moe.chenxy.huaweipods.ui.components.PodStatus
+import moe.chenxy.huaweipods.ui.components.SoundcoreButtonControls
 import moe.chenxy.huaweipods.ui.components.SurroundSoundControl
 import moe.chenxy.huaweipods.ui.components.LdacControl
 import moe.chenxy.huaweipods.ui.components.WearDetectionControl
@@ -87,6 +88,7 @@ import moe.chenxy.huaweipods.pods.supportsDiscreteAncLevels
 import moe.chenxy.huaweipods.pods.supportsGestureConfiguration
 import moe.chenxy.huaweipods.pods.supportsLowLatencyControl
 import moe.chenxy.huaweipods.pods.supportsSoundcoreAnc
+import moe.chenxy.huaweipods.pods.supportsSoundcoreButtons
 import moe.chenxy.huaweipods.pods.supportsSurroundSound
 import moe.chenxy.huaweipods.pods.supportsLdac
 import moe.chenxy.huaweipods.pods.supportsTransparency
@@ -588,6 +590,16 @@ private fun LazyListScope.podControlItems(
                 route = deviceRoute,
                 address = connectedDeviceAddress,
                 modifier = Modifier.padding(horizontal = 12.dp, vertical = 12.dp),
+            )
+        }
+    }
+
+    if (deviceRoute.supportsSoundcoreButtons) {
+        item {
+            SoundcoreButtonControls(
+                route = deviceRoute,
+                address = connectedDeviceAddress,
+                modifier = Modifier.padding(horizontal = 12.dp, vertical = 4.dp),
             )
         }
     }

@@ -30,6 +30,7 @@ data class SoundcoreStateUpdate(
     val transparencyMode: Int = 0,
     val windNoise: Boolean = true,
     val environmentDetection: Boolean = false,
+    val buttonConfig: SoundcoreButtonConfiguration? = null,
 )
 
 data class SoundcoreSoundModes(
@@ -57,6 +58,9 @@ object SoundcorePacket {
     const val CMD_SET_LDAC = 0xFF01 // [0x01, 0xFF]
     const val CMD_REQUEST_LDAC_STATE = 0x7F01 // [0x01, 0x7F]
     const val CMD_LDAC_STATE_INBOUND = 0x7F01 // [0x01, 0x7F]
+    const val CMD_SET_BUTTON_ACTION = 0x8104 // [0x04, 0x81]
+    const val CMD_RESET_BUTTONS = 0x8204 // [0x04, 0x82]
+    const val CMD_SET_BUTTON_ENABLED = 0x8304 // [0x04, 0x83]
 
     fun calculateChecksum(data: ByteArray, offset: Int = 0, length: Int = data.size): Byte {
         var sum = 0
@@ -227,6 +231,88 @@ object SoundcorePacket {
     }
 
     /**
+     * Builds SetButtonConfiguration (cmd [0x04, 0x81]) for tap, double-tap, triple-tap, or hold.
+     */
+    fun buildSetButtonActionPacket(
+        side: SoundcoreButtonSide,
+        pressKind: SoundcoreButtonPressKind,
+        encodedActionByte: Int,
+    ): ByteArray = buildPacket(
+        byteArrayOf(0x04, 0x81.toByte()),
+        byteArrayOf(
+            side.wireValue.toByte(),
+            pressKind.wireButtonId.toByte(),
+            (encodedActionByte and 0xFF).toByte(),
+        ),
+    )
+
+    /**
+     * Builds SetButtonConfigurationEnabled (cmd [0x04, 0x83]) for models using enabled bitmasks (e.g. A3952).
+     */
+    fun buildSetButtonEnabledPacket(
+        side: SoundcoreButtonSide,
+        pressKind: SoundcoreButtonPressKind,
+        encodedEnabledByte: Int,
+    ): ByteArray = buildPacket(
+        byteArrayOf(0x04, 0x83.toByte()),
+        byteArrayOf(
+            side.wireValue.toByte(),
+            pressKind.wireButtonId.toByte(),
+            (encodedEnabledByte and 0xFF).toByte(),
+        ),
+    )
+
+    /**
+     * Builds ResetButtonConfigurationsToDefault (cmd [0x04, 0x82]).
+     */
+    fun buildResetButtonConfigPacket(): ByteArray =
+        buildPacket(byteArrayOf(0x04, 0x82.toByte()))
+
+    fun buildButtonWritePackets(writes: List<SoundcoreButtonWrite>): List<ByteArray> =
+        writes.map { write ->
+            when (write) {
+                is SoundcoreButtonWrite.SetAction -> buildSetButtonActionPacket(
+                    side = write.side,
+                    pressKind = write.pressKind,
+                    encodedActionByte = write.encodedActionByte,
+                )
+                is SoundcoreButtonWrite.SetEnabled -> buildSetButtonEnabledPacket(
+                    side = write.side,
+                    pressKind = write.pressKind,
+                    encodedEnabledByte = write.encodedEnabledByte,
+                )
+            }
+        }
+
+    internal fun parseButtonConfiguration(
+        body: ByteArray,
+        model: SoundcoreModel,
+        slotsOrder: List<SoundcoreButtonSlot>,
+        startOffset: Int,
+    ): SoundcoreButtonConfiguration? {
+        val requiredLength = startOffset + slotsOrder.size * 2
+        if (body.size < requiredLength) return null
+        val twsConnected = body.size > 1 && (body[1].toInt() and 0xFF) == 1
+        val slotMap = buildMap {
+            slotsOrder.forEachIndexed { index, slot ->
+                val base = startOffset + index * 2
+                put(
+                    slot,
+                    SoundcoreButtonSlotState(
+                        enabledByte = body[base].toInt() and 0xFF,
+                        actionByte = body[base + 1].toInt() and 0xFF,
+                    ),
+                )
+            }
+        }
+        return SoundcoreButtonConfiguration(
+            model = model,
+            twsConnected = twsConnected,
+            slots = slotMap,
+        )
+    }
+
+    /**
      * Attempts to parse an inbound packet from a buffer starting at offset 0.
      * Returns a pair of (parsed packet, consumed bytes count) or null if buffer is incomplete.
      */
@@ -391,6 +477,13 @@ object SoundcorePacket {
             (body[152].toInt() and 0xFF) == 1
         } else null
 
+        val buttonConfig = parseButtonConfiguration(
+            body = body,
+            model = SoundcoreModel.A3947,
+            slotsOrder = SoundcoreButtonSlot.a3947Order,
+            startOffset = 109,
+        )
+
         return SoundcoreStateUpdate(
             battery = battery,
             ancMode = ancMode,
@@ -402,6 +495,7 @@ object SoundcorePacket {
             transparencyMode = transparencyMode,
             windNoise = windNoise,
             environmentDetection = environmentDetection,
+            buttonConfig = buttonConfig,
         )
     }
 
@@ -489,6 +583,13 @@ object SoundcorePacket {
             (body[128].toInt() and 0xFF) == 1
         } else null
 
+        val buttonConfig = parseButtonConfiguration(
+            body = body,
+            model = SoundcoreModel.A3952,
+            slotsOrder = SoundcoreButtonSlot.a3952Order,
+            startOffset = 104,
+        )
+
         return SoundcoreStateUpdate(
             battery = battery,
             ancMode = ancMode,
@@ -496,6 +597,7 @@ object SoundcorePacket {
             isAdaptiveAnc = isAdaptiveAnc,
             gamingMode = null,
             wearDetection = wearDetection,
+            buttonConfig = buttonConfig,
         )
     }
 

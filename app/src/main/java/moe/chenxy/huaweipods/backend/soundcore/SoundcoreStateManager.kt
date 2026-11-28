@@ -56,6 +56,8 @@ object SoundcoreStateManager {
     var activeModel: SoundcoreModel = SoundcoreModel.A3947
     var cachedManualAncLevel: Int = 5
         internal set
+    var buttonConfig: SoundcoreButtonConfiguration? = null
+        internal set
 
     fun levelToPercent(level: Int, maxLevel: Int = 5): Int {
         if (level == 255 || level < 0) return 0
@@ -120,6 +122,12 @@ object SoundcoreStateManager {
                     wearDetection = (body[128].toInt() and 0xFF) == 1
                 }
                 gamingMode = null
+                SoundcorePacket.parseButtonConfiguration(
+                    body = body,
+                    model = SoundcoreModel.A3952,
+                    slotsOrder = SoundcoreButtonSlot.a3952Order,
+                    startOffset = 104,
+                )?.let { buttonConfig = it }
             }
             SoundcoreModel.A3947 -> {
                 rawCase = if (body.size > 139) body[139].toInt() and 0xFF else 255
@@ -184,13 +192,25 @@ object SoundcoreStateManager {
                 if (body.size > 152) {
                     wearDetection = (body[152].toInt() and 0xFF) == 1
                 }
+                SoundcorePacket.parseButtonConfiguration(
+                    body = body,
+                    model = SoundcoreModel.A3947,
+                    slotsOrder = SoundcoreButtonSlot.a3947Order,
+                    startOffset = 109,
+                )?.let { buttonConfig = it }
             }
         }
 
         runCatching {
+            val btnSummary = buttonConfig?.let { cfg ->
+                SoundcoreButtonSlot.orderFor(effectiveModel).joinToString(",") { slot ->
+                    val raw = cfg.slots[slot]
+                    "${slot.key}=${raw?.enabledByte?.toString(16)}/${raw?.actionByte?.toString(16)}->${cfg.actionFor(slot)?.extraName}"
+                }
+            }
             android.util.Log.i(
                 "SoundcoreState",
-                "updateFromStateUpdate ($effectiveModel): rawL=$rawL rawR=$rawR rawCase=$rawCase caseChg=$caseChg ancMode=$ancMode wear=$wearDetection bodyLen=${body.size}"
+                "updateFromStateUpdate ($effectiveModel): rawL=$rawL rawR=$rawR rawCase=$rawCase caseChg=$caseChg ancMode=$ancMode wear=$wearDetection bodyLen=${body.size} buttons=[$btnSummary]"
             )
         }
 
@@ -320,6 +340,7 @@ object SoundcoreStateManager {
         transparencyMode = 0
         windNoiseReduction = true
         environmentDetection = false
+        buttonConfig = null
         activeModel = SoundcoreModel.A3947
     }
 }

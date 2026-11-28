@@ -289,4 +289,27 @@
     <string name="soundcore_transparency_vocal">人声模式</string>
     <string name="soundcore_ldac">LDAC</string>
     <string name="soundcore_ldac_summary">高解析度音频传输，可能会增加功耗</string>
+    <string name="home_lsposed_waiting_service">等待 LSPosed 服务连接</string>
+    <string name="home_lsposed_activate_scopes">请在LSPosed中激活作用域</string>
+    <string name="home_bluetooth_status_title">蓝牙状态</string>
+    <string name="home_bluetooth_enabled">已开启</string>
+    <string name="home_bluetooth_disabled">未开启</string>
+    <string name="home_paired_bluetooth_title">配对蓝牙</string>
+    <string name="home_status_lsposed_inactive">LSPosed 未激活</string>
+    <string name="home_status_checking">模块检查中</string>
+    <string name="home_status_reload_required">模块需要重载</string>
+    <string name="home_status_service_timeout">模块服务超时</string>
+    <string name="home_status_active">模块已激活</string>
+    <string name="home_summary_waiting_bluetooth">正在等待蓝牙模块响应</string>
+    <string name="home_summary_reload_required">旧版本仍运行，请重启作用域</string>
+    <string name="home_summary_service_unresponsive">模块服务未响应</string>
+    <string name="home_summary_service_connected">模块服务已连接</string>
+    <string name="home_info_system_version">系统版本</string>
+    <string name="home_info_app_version">应用版本</string>
+    <string name="home_info_android_version">Android 版本</string>
+    <string name="home_info_lsposed_version">LSPosed 版本</string>
+    <string name="home_info_build_time">构建时间</string>
+    <string name="home_info_device_model">设备型号</string>
+    <string name="home_value_unknown">未知</string>
+    <string name="coloros_popup_done">完成</string>
 </resources>

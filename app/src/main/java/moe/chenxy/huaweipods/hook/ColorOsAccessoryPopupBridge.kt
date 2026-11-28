@@ -9,7 +9,10 @@ import android.os.Handler
 import android.os.Looper
 import android.os.Parcelable
 import dalvik.system.PathClassLoader
+import java.util.Locale
 import moe.chenxy.huaweipods.BuildConfig
+import moe.chenxy.huaweipods.R
+import moe.chenxy.huaweipods.utils.ModuleResourceResolver
 
 /**
  * Calls ColorOS' own PantaConnect discovery-dialog renderer.
@@ -114,7 +117,10 @@ internal object ColorOsAccessoryPopupBridge {
         // back to its host resources when this package is not an installed PantaConnect plugin.
         setString("setPackageName", popupMarkerPackageName(imageFileName, fallbackDrawableName))
         setString("setTitle", deviceName)
-        setString("setContinueButton", "完成")
+        val doneText = runCatching {
+            ModuleResourceResolver.resources(context)?.getString(R.string.coloros_popup_done)
+        }.getOrNull() ?: if (Locale.getDefault().language == Locale.CHINESE.language) "完成" else "Done"
+        setString("setContinueButton", doneText)
         setString("setNotificationTile", deviceName)
         setString("setNotificationContent", batteryText)
         paramsClass.getMethod("setHideCancelButton", Boolean::class.javaPrimitiveType)

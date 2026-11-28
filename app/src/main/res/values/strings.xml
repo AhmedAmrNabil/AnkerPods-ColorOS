@@ -288,4 +288,27 @@
     <string name="soundcore_transparency_vocal">Vocal mode</string>
     <string name="soundcore_ldac">LDAC</string>
     <string name="soundcore_ldac_summary">High-resolution audio streaming. May increase power consumption.</string>
+    <string name="home_lsposed_waiting_service">Waiting for LSPosed service</string>
+    <string name="home_lsposed_activate_scopes">Activate module scopes in LSPosed</string>
+    <string name="home_bluetooth_status_title">Bluetooth</string>
+    <string name="home_bluetooth_enabled">Enabled</string>
+    <string name="home_bluetooth_disabled">Disabled</string>
+    <string name="home_paired_bluetooth_title">Paired devices</string>
+    <string name="home_status_lsposed_inactive">LSPosed inactive</string>
+    <string name="home_status_checking">Checking module</string>
+    <string name="home_status_reload_required">Reload required</string>
+    <string name="home_status_service_timeout">Service timeout</string>
+    <string name="home_status_active">Module active</string>
+    <string name="home_summary_waiting_bluetooth">Waiting for Bluetooth module response</string>
+    <string name="home_summary_reload_required">Old version still active; restart scopes</string>
+    <string name="home_summary_service_unresponsive">Module service not responding</string>
+    <string name="home_summary_service_connected">Module service connected</string>
+    <string name="home_info_system_version">System version</string>
+    <string name="home_info_app_version">App version</string>
+    <string name="home_info_android_version">Android version</string>
+    <string name="home_info_lsposed_version">LSPosed version</string>
+    <string name="home_info_build_time">Build time</string>
+    <string name="home_info_device_model">Device model</string>
+    <string name="home_value_unknown">Unknown</string>
+    <string name="coloros_popup_done">Done</string>
 </resources>

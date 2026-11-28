@@ -24,6 +24,7 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
@@ -66,9 +67,9 @@ fun HomePage(
         )
     }
     val inactiveSummary = if (xposedService == null) {
-        "等待 LSPosed 服务连接"
+        stringResource(R.string.home_lsposed_waiting_service)
     } else {
-        "请在LSPosed中激活作用域"
+        stringResource(R.string.home_lsposed_activate_scopes)
     }
 
     LazyColumn(
@@ -108,6 +109,13 @@ private fun StatusGrid(
     onBluetoothStatusClick: () -> Unit,
     onPairedBluetoothClick: () -> Unit,
 ) {
+    val bluetoothTitle = stringResource(R.string.home_bluetooth_status_title)
+    val bluetoothValue = stringResource(
+        if (bluetoothEnabled) R.string.home_bluetooth_enabled else R.string.home_bluetooth_disabled,
+    )
+    val pairedTitle = stringResource(R.string.home_paired_bluetooth_title)
+    val pairedValue = bondedDeviceCount.toString()
+
     BoxWithConstraints(modifier = Modifier.fillMaxWidth()) {
         if (maxWidth >= 600.dp) {
             Row(
@@ -116,8 +124,8 @@ private fun StatusGrid(
                 verticalAlignment = Alignment.CenterVertically,
             ) {
                 StatusCard(active = active, inactiveSummary = inactiveSummary, bluetoothServiceResponsive = bluetoothServiceResponsive, modifier = Modifier.weight(1f).height(112.dp))
-                StatCard(title = "蓝牙状态", value = if (bluetoothEnabled) "已开启" else "未开启", modifier = Modifier.weight(1f).height(112.dp), onClick = onBluetoothStatusClick)
-                StatCard(title = "配对蓝牙", value = bondedDeviceCount.toString(), modifier = Modifier.weight(1f).height(112.dp), onClick = onPairedBluetoothClick)
+                StatCard(title = bluetoothTitle, value = bluetoothValue, modifier = Modifier.weight(1f).height(112.dp), onClick = onBluetoothStatusClick)
+                StatCard(title = pairedTitle, value = pairedValue, modifier = Modifier.weight(1f).height(112.dp), onClick = onPairedBluetoothClick)
             }
         } else {
             Row(
@@ -130,8 +138,8 @@ private fun StatusGrid(
                     modifier = Modifier.weight(1f).aspectRatio(1f),
                     verticalArrangement = Arrangement.spacedBy(12.dp),
                 ) {
-                    StatCard(title = "蓝牙状态", value = if (bluetoothEnabled) "已开启" else "未开启", modifier = Modifier.weight(1f), onClick = onBluetoothStatusClick)
-                    StatCard(title = "配对蓝牙", value = bondedDeviceCount.toString(), modifier = Modifier.weight(1f), onClick = onPairedBluetoothClick)
+                    StatCard(title = bluetoothTitle, value = bluetoothValue, modifier = Modifier.weight(1f), onClick = onBluetoothStatusClick)
+                    StatCard(title = pairedTitle, value = pairedValue, modifier = Modifier.weight(1f), onClick = onPairedBluetoothClick)
                 }
             }
         }
@@ -172,11 +180,11 @@ private fun StatusCard(active: Boolean, inactiveSummary: String, bluetoothServic
             Column(modifier = Modifier.fillMaxSize().padding(16.dp)) {
                 Text(
                     text = when {
-                        !active -> "LSPosed 未激活"
-                        bluetoothServiceResponsive == ModuleHealth.CHECKING -> "模块检查中"
-                        bluetoothServiceResponsive == ModuleHealth.RELOAD_REQUIRED -> "模块需要重载"
-                        serviceTimeout -> "模块服务超时"
-                        else -> "模块已激活"
+                        !active -> stringResource(R.string.home_status_lsposed_inactive)
+                        bluetoothServiceResponsive == ModuleHealth.CHECKING -> stringResource(R.string.home_status_checking)
+                        bluetoothServiceResponsive == ModuleHealth.RELOAD_REQUIRED -> stringResource(R.string.home_status_reload_required)
+                        serviceTimeout -> stringResource(R.string.home_status_service_timeout)
+                        else -> stringResource(R.string.home_status_active)
                     },
                     fontSize = 20.sp,
                     fontWeight = FontWeight.SemiBold,
@@ -185,10 +193,10 @@ private fun StatusCard(active: Boolean, inactiveSummary: String, bluetoothServic
                 Text(
                     text = when {
                         !active -> inactiveSummary
-                        bluetoothServiceResponsive == ModuleHealth.CHECKING -> "正在等待蓝牙模块响应"
-                        bluetoothServiceResponsive == ModuleHealth.RELOAD_REQUIRED -> "旧版本仍运行，请重启作用域"
-                        serviceTimeout -> "模块服务未响应"
-                        else -> "模块服务已连接"
+                        bluetoothServiceResponsive == ModuleHealth.CHECKING -> stringResource(R.string.home_summary_waiting_bluetooth)
+                        bluetoothServiceResponsive == ModuleHealth.RELOAD_REQUIRED -> stringResource(R.string.home_summary_reload_required)
+                        serviceTimeout -> stringResource(R.string.home_summary_service_unresponsive)
+                        else -> stringResource(R.string.home_summary_service_connected)
                     },
                     fontSize = 14.sp,
                     fontWeight = FontWeight.Medium,
@@ -248,14 +256,15 @@ private fun StatCard(title: String, value: String, modifier: Modifier = Modifier
 
 @Composable
 private fun InfoCard(systemInfo: HomeSystemInfo, xposedService: XposedService?) {
+    val unknownValue = stringResource(R.string.home_value_unknown)
     Card {
         Column(modifier = Modifier.fillMaxWidth().padding(16.dp)) {
-            InfoText(title = "系统版本", content = systemInfo.systemVersion)
-            InfoText(title = "应用版本", content = systemInfo.appVersion)
-            InfoText(title = "Android 版本", content = systemInfo.androidVersion)
-            InfoText(title = "LSPosed 版本", content = lsposedVersion(xposedService).ifBlank { "未知" })
-            InfoText(title = "构建时间", content = systemInfo.buildDate.ifBlank { "未知" })
-            InfoText(title = "设备型号", content = systemInfo.deviceModel.ifBlank { "未知" }, bottomPadding = 0.dp)
+            InfoText(title = stringResource(R.string.home_info_system_version), content = systemInfo.systemVersion)
+            InfoText(title = stringResource(R.string.home_info_app_version), content = systemInfo.appVersion)
+            InfoText(title = stringResource(R.string.home_info_android_version), content = systemInfo.androidVersion)
+            InfoText(title = stringResource(R.string.home_info_lsposed_version), content = lsposedVersion(xposedService).ifBlank { unknownValue })
+            InfoText(title = stringResource(R.string.home_info_build_time), content = systemInfo.buildDate.ifBlank { unknownValue })
+            InfoText(title = stringResource(R.string.home_info_device_model), content = systemInfo.deviceModel.ifBlank { unknownValue }, bottomPadding = 0.dp)
         }
     }
 }

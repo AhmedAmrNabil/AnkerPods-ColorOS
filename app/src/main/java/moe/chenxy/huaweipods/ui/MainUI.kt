@@ -124,8 +124,9 @@ sealed interface Screen : NavKey {
 
 private const val DEVICE_CONNECT_TIMEOUT_MS = 15_000L
 private const val GITHUB_REPOSITORY_URL = "https://github.com/ByteJuno/HuaweiPods-ColorOS"
-// 开发者卡片展示本适配版维护者；“原项目”一栏保留 HuaweiPods 原作者署名与入口。
-private const val GITHUB_DEVELOPER_URL = "https://github.com/ByteJuno"
+// 开发者卡片展示本分支维护者；“原项目”一栏保留 ColorOS 适配者与 HuaweiPods 原作者署名与入口。
+private const val GITHUB_DEVELOPER_URL = "https://github.com/AhmedAmrNabil"
+private const val UPSTREAM_COLOROS_URL = "https://github.com/ByteJuno"
 private const val TELEGRAM_CHANNEL_URL = "https://t.me/ByteJuno"
 private const val UPSTREAM_REPOSITORY_URL = "https://github.com/Nshpiter/HuaweiPods"
 private const val GITHUB_RELEASES_URL = "$GITHUB_REPOSITORY_URL/releases"
@@ -1069,6 +1070,7 @@ internal fun MainUI(
         onOpenChangelog = { openExternalUrl(context, GITHUB_RELEASES_URL) },
         onOpenIssues = { openExternalUrl(context, GITHUB_ISSUES_URL) },
         onOpenUpstream = { openExternalUrl(context, UPSTREAM_REPOSITORY_URL) },
+        onOpenColorOsUpstream = { openExternalUrl(context, UPSTREAM_COLOROS_URL) },
         onOpenOnboarding = onOpenOnboarding,
         onOpenSettings = {
             if (backStack.lastOrNull() != Screen.Settings) {

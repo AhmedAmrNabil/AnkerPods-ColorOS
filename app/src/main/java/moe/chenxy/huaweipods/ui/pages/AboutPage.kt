@@ -5,6 +5,7 @@ import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.isSystemInDarkTheme
 import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
@@ -90,6 +91,7 @@ internal data class AboutPageActions(
     val onOpenChangelog: () -> Unit,
     val onOpenIssues: () -> Unit,
     val onOpenUpstream: () -> Unit,
+    val onOpenColorOsUpstream: () -> Unit = onOpenUpstream,
     val onOpenOnboarding: () -> Unit,
     val onOpenSettings: () -> Unit,
     val onOpenReferences: () -> Unit,
@@ -114,6 +116,7 @@ fun AboutPage(
     onOpenChangelog: () -> Unit,
     onOpenIssues: () -> Unit,
     onOpenUpstream: () -> Unit,
+    onOpenColorOsUpstream: () -> Unit = onOpenUpstream,
     onOpenOnboarding: () -> Unit,
     onOpenSettings: () -> Unit,
     onOpenReferences: () -> Unit,
@@ -215,6 +218,12 @@ fun AboutPage(
                         modifier = Modifier.fillMaxWidth(),
                         colors = CardDefaults.defaultColors(),
                     ) {
+                        AboutAvatarRow(
+                            title = stringResource(R.string.about_upstream_coloros_title),
+                            summary = stringResource(R.string.about_upstream_coloros_summary),
+                            avatar = R.drawable.about_maintainer_avatar,
+                            onClick = onOpenColorOsUpstream,
+                        )
                         AboutAvatarRow(
                             title = stringResource(R.string.about_upstream_title),
                             summary = stringResource(R.string.about_upstream_summary),
@@ -357,6 +366,7 @@ internal fun AboutTabPage(
         onOpenChangelog = actions.onOpenChangelog,
         onOpenIssues = actions.onOpenIssues,
         onOpenUpstream = actions.onOpenUpstream,
+        onOpenColorOsUpstream = actions.onOpenColorOsUpstream,
         onOpenOnboarding = actions.onOpenOnboarding,
         onOpenSettings = actions.onOpenSettings,
         onOpenReferences = actions.onOpenReferences,
@@ -455,15 +465,21 @@ private fun DeveloperCard(onOpenDeveloper: () -> Unit) {
                 .padding(horizontal = 18.dp, vertical = 14.dp),
             verticalAlignment = Alignment.CenterVertically,
         ) {
-            Image(
-                painter = painterResource(R.drawable.about_maintainer_avatar),
-                contentDescription = null,
-                contentScale = ContentScale.Crop,
+            Box(
                 modifier = Modifier
                     .size(56.dp)
                     .clip(CircleShape)
+                    .background(MiuixTheme.colorScheme.primary.copy(alpha = 0.14f))
                     .border(2.dp, Color.White.copy(alpha = 0.68f), CircleShape),
-            )
+                contentAlignment = Alignment.Center,
+            ) {
+                Text(
+                    text = "AN",
+                    fontSize = 18.sp,
+                    fontWeight = FontWeight.Bold,
+                    color = MiuixTheme.colorScheme.primary,
+                )
+            }
             Column(
                 modifier = Modifier.padding(start = 14.dp),
             ) {

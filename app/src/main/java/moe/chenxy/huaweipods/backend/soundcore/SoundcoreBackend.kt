@@ -178,7 +178,7 @@ object SoundcoreBackend : EarbudBackend {
     }
 
     @SuppressLint("MissingPermission")
-    override fun connect(context: Context, device: BluetoothDevice) {
+    override fun connect(context: Context, device: BluetoothDevice, isSessionRestore: Boolean) {
         if (!isSupported(device)) return
         Log.i(TAG, "Connecting to Soundcore device: ${device.address}")
 

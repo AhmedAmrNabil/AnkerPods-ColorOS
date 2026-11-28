@@ -532,13 +532,7 @@ private fun PopupContent(
 
     Scaffold(containerColor = Color.Transparent) { _ ->
         val rawName = target.deviceName.ifEmpty { stringResource(R.string.app_name) }
-        val deviceName = if (rawName.startsWith("soundcore", ignoreCase = true)) {
-            rawName.replaceFirst("soundcore", "Soundcore", ignoreCase = true)
-        } else if (target.route.isSoundcore && !rawName.contains("soundcore", ignoreCase = true)) {
-            "Soundcore $rawName"
-        } else {
-            rawName
-        }
+        val deviceName = formatPopupDeviceTitle(rawName, target.route.isSoundcore)
         OverlayBottomSheet(
             title = null,
             show = showDialog.value,
@@ -898,6 +892,14 @@ internal fun popupBroadcastMatchesTarget(
     val receivedAddress = received.address?.trim()?.takeIf(String::isNotEmpty) ?: return false
     return receivedAddress.equals(target.address, ignoreCase = true) &&
         received.route == target.route
+}
+
+internal fun formatPopupDeviceTitle(rawName: String, isSoundcore: Boolean): String = when {
+    rawName.startsWith("soundcore", ignoreCase = true) ->
+        rawName.replaceFirst("soundcore", "Soundcore", ignoreCase = true)
+    isSoundcore && !rawName.contains("soundcore", ignoreCase = true) ->
+        "Soundcore $rawName"
+    else -> rawName
 }
 
 internal fun Intent.putPopupTarget(target: PopupDeviceTarget) {

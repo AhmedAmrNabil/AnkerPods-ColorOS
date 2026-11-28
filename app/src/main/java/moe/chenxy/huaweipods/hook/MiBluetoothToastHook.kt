@@ -704,9 +704,9 @@ object MiBluetoothToastHook : HookContext() {
                                     val device = intent.getParcelableExtra("device", BluetoothDevice::class.java)
                                         ?: return@runCatching
                                     val address = device.address
-                                    disconnectedNotificationAddresses.remove(address)
                                     if (!shouldAcceptPodsNotificationUpdate(
-                                            disconnectedSinceLastConnect = false,
+                                            disconnectedSinceLastConnect =
+                                                address in disconnectedNotificationAddresses,
                                             deviceConnected = deviceConnectionState(device),
                                         )
                                     ) {

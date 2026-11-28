@@ -22,6 +22,9 @@ import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
+import moe.chenxy.huaweipods.BottomPopupActivity
+import moe.chenxy.huaweipods.BottomPopupAutoShowPolicy
+import moe.chenxy.huaweipods.BottomPopupSessions
 import moe.chenxy.huaweipods.BuildConfig
 import moe.chenxy.huaweipods.backend.EarbudBackend
 import moe.chenxy.huaweipods.backend.EarbudState
@@ -33,6 +36,7 @@ import moe.chenxy.huaweipods.pods.HuaweiDeviceRoute
 import moe.chenxy.huaweipods.pods.NoiseControlMode
 import moe.chenxy.huaweipods.pods.encodeHuaweiDeviceRouteForBroadcast
 import moe.chenxy.huaweipods.pods.huaweiDeviceRoute
+import moe.chenxy.huaweipods.pods.isKnown
 import moe.chenxy.huaweipods.pods.isSoundcore
 import moe.chenxy.huaweipods.pods.supportsLowLatencyControl
 import moe.chenxy.huaweipods.utils.miuiStrongToast.MiuiStrongToastUtil
@@ -42,6 +46,7 @@ import moe.chenxy.huaweipods.utils.miuiStrongToast.data.HuaweiPodsAction
 import moe.chenxy.huaweipods.utils.miuiStrongToast.data.addHuaweiPodsAction
 import moe.chenxy.huaweipods.utils.miuiStrongToast.data.sendIdentitySharingBroadcast
 import java.io.IOException
+import java.util.UUID
 import java.util.concurrent.atomic.AtomicLong
 
 object SoundcoreBackend : EarbudBackend {
@@ -65,8 +70,12 @@ object SoundcoreBackend : EarbudBackend {
     @Volatile
     private var socket: BluetoothSocket? = null
     private val socketLock = Any()
+    private val sessionStateLock = Any()
 
     private val sessionGenerationRef = AtomicLong(0)
+    private val bottomPopupAutoShowPolicy = BottomPopupAutoShowPolicy()
+    @Volatile
+    private var bottomPopupSessionId = ""
     private var backendScope: CoroutineScope? = null
     private var connectionJob: Job? = null
     private var receiverRegistered = false
@@ -180,23 +189,40 @@ object SoundcoreBackend : EarbudBackend {
     @SuppressLint("MissingPermission")
     override fun connect(context: Context, device: BluetoothDevice, isSessionRestore: Boolean) {
         if (!isSupported(device)) return
-        Log.i(TAG, "Connecting to Soundcore device: ${device.address}")
-
-        appContext = context.applicationContext ?: context
-        activeDevice = device
-        moe.chenxy.huaweipods.hook.MiBluetoothToastHook.markConnected(device.address)
+        Log.i(TAG, "Connecting to Soundcore device: ${device.address} restore=$isSessionRestore")
 
         val resolvedRoute = device.huaweiDeviceRoute().takeIf { it.isSoundcore }
             ?: SoundcoreDeviceIdentifier.resolveRoute(device)
-        activeRoute = resolvedRoute
-        activeModel = SoundcoreDeviceIdentifier.resolveModel(resolvedRoute, device.name ?: device.alias)
-        SoundcoreStateManager.activeModel = activeModel
-        val defaultLevel = if (activeModel == SoundcoreModel.A3952) 3 else 5
+        val resolvedModel = SoundcoreDeviceIdentifier.resolveModel(resolvedRoute, device.name ?: device.alias)
+
+        val generation = synchronized(sessionStateLock) {
+            val previousDevice = activeDevice
+            val deviceChanged = previousDevice != null &&
+                !previousDevice.address.equals(device.address, ignoreCase = true)
+            val routeChanged = previousDevice != null && activeRoute != resolvedRoute
+            val newSession = previousDevice == null || deviceChanged || routeChanged
+            val gen = if (newSession) sessionGenerationRef.incrementAndGet() else sessionGenerationRef.get()
+            if (newSession) {
+                bottomPopupSessionId = UUID.randomUUID().toString()
+            }
+            // Do not allow duplicate connect() calls for an active session to upgrade restore -> auto-show.
+            bottomPopupAutoShowPolicy.beginSession(gen, isSessionRestore)
+
+            appContext = context.applicationContext ?: context
+            activeDevice = device
+            activeRoute = resolvedRoute
+            activeModel = resolvedModel
+            gen
+        }
+
+        moe.chenxy.huaweipods.hook.MiBluetoothToastHook.markConnected(device.address)
+        SoundcoreStateManager.activeModel = resolvedModel
+        val defaultLevel = if (resolvedModel == SoundcoreModel.A3952) 3 else 5
         val savedLevel = loadCachedManualAncLevel(device.address) ?: defaultLevel
         SoundcoreStateManager.cachedManualAncLevel = savedLevel
 
         val deviceName = runCatching { device.name ?: device.alias }.getOrNull()
-            ?: activeModel.displayName
+            ?: resolvedModel.displayName
 
         _state.update {
             it.copy(
@@ -206,7 +232,7 @@ object SoundcoreBackend : EarbudBackend {
                 deviceName = deviceName,
                 deviceAddress = device.address,
                 battery = null,
-                ancMode = NoiseControlMode.OFF,
+                ancMode = NoiseControlMode.UNKNOWN,
                 ancSubMode = null,
             )
         }
@@ -218,13 +244,16 @@ object SoundcoreBackend : EarbudBackend {
         backendScope = scope
 
         connectionJob = scope.launch {
-            runConnectionLoop(context, device)
+            runConnectionLoop(context, device, generation)
         }
     }
 
     @SuppressLint("MissingPermission")
-    private suspend fun runConnectionLoop(context: Context, device: BluetoothDevice) {
-        val currentGen = sessionGenerationRef.incrementAndGet()
+    private suspend fun runConnectionLoop(
+        context: Context,
+        device: BluetoothDevice,
+        expectedGeneration: Long,
+    ) {
         val uuid = SoundcoreUuid.selectRfcommUuid(device)
         Log.i(TAG, "Attempting RFCOMM connection with UUID=$uuid to device=${device.address}")
 
@@ -232,7 +261,7 @@ object SoundcoreBackend : EarbudBackend {
             device.createRfcommSocketToServiceRecord(uuid)
         } catch (e: IOException) {
             Log.e(TAG, "Failed to create RFCOMM socket", e)
-            disconnect(context, device)
+            if (sessionGenerationRef.get() == expectedGeneration) disconnect(context, device)
             return
         }
 
@@ -243,7 +272,12 @@ object SoundcoreBackend : EarbudBackend {
         } catch (e: IOException) {
             Log.w(TAG, "Socket connection failed", e)
             try { newSocket.close() } catch (_: Exception) {}
-            disconnect(context, device)
+            if (sessionGenerationRef.get() == expectedGeneration) disconnect(context, device)
+            return
+        }
+
+        if (sessionGenerationRef.get() != expectedGeneration) {
+            try { newSocket.close() } catch (_: Exception) {}
             return
         }
 
@@ -252,7 +286,7 @@ object SoundcoreBackend : EarbudBackend {
         }
 
         val deviceName = runCatching { device.name ?: device.alias }.getOrNull()
-            ?: SoundcoreDeviceIdentifier.DISPLAY_NAME_A3947
+            ?: activeModel.displayName
 
         _state.update {
             it.copy(
@@ -266,6 +300,7 @@ object SoundcoreBackend : EarbudBackend {
 
         sendConnectionState("connected")
         sendConnectedBroadcast(device, deviceName)
+        maybeShowBottomPopup(context, device)
         sendAncLevel(SoundcoreStateManager.cachedManualAncLevel)
         sendRequestState(force = true)
         requestLdacState()
@@ -284,7 +319,7 @@ object SoundcoreBackend : EarbudBackend {
         } catch (e: IOException) {
             Log.e(TAG, "Failed to open inputStream", e)
             heartbeatJob?.cancel()
-            disconnect(context, device)
+            if (sessionGenerationRef.get() == expectedGeneration) disconnect(context, device)
             return
         }
 
@@ -319,7 +354,7 @@ object SoundcoreBackend : EarbudBackend {
             Log.i(TAG, "Socket read ended or disconnected", e)
         } finally {
             heartbeatJob?.cancel()
-            disconnect(context, device)
+            if (sessionGenerationRef.get() == expectedGeneration) disconnect(context, device)
         }
     }
 
@@ -380,6 +415,7 @@ object SoundcoreBackend : EarbudBackend {
                     }
                     wearDetection?.let { sendWearDetection(it) }
                     MiuiStrongToastUtil.showPodsNotificationByMiuiBt(context, battery, device)
+                    maybeShowBottomPopup(context, device)
                 }
             }
             SoundcorePacket.CMD_BATTERY_LEVEL -> {
@@ -449,29 +485,37 @@ object SoundcoreBackend : EarbudBackend {
     }
 
     override fun disconnect(context: Context, device: BluetoothDevice) {
-        synchronized(socketLock) {
-            try {
-                socket?.close()
-            } catch (_: Exception) {}
-            socket = null
+        synchronized(sessionStateLock) {
+            val current = activeDevice
+            if (current != null && !current.address.equals(device.address, ignoreCase = true)) {
+                return
+            }
+            synchronized(socketLock) {
+                try {
+                    socket?.close()
+                } catch (_: Exception) {}
+                socket = null
+            }
+
+            connectionJob?.cancel()
+            connectionJob = null
+
+            pendingAncMode = null
+            pendingIsAdaptive = null
+            lastSetSoundModesTime = 0L
+            SoundcoreStateManager.onDisconnect()
+            ColorOsSystemBatteryBridge.clear(context, device)
+            MiuiStrongToastUtil.cancelPodsNotificationByMiuiBt(context, device)
+            sendConnectionState("disconnected")
+            sendDisconnectedBroadcast(device)
+
+            sessionGenerationRef.incrementAndGet()
+            bottomPopupSessionId = ""
+            activeRoute = HuaweiDeviceRoute.SOUNDCORE_LIBERTY_4_NC
+            activeModel = SoundcoreModel.A3947
+            _state.update { EarbudState() }
+            activeDevice = null
         }
-
-        connectionJob?.cancel()
-        connectionJob = null
-
-        activeRoute = HuaweiDeviceRoute.SOUNDCORE_LIBERTY_4_NC
-        activeModel = SoundcoreModel.A3947
-        pendingAncMode = null
-        pendingIsAdaptive = null
-        lastSetSoundModesTime = 0L
-        SoundcoreStateManager.onDisconnect()
-        ColorOsSystemBatteryBridge.clear(context, device)
-        MiuiStrongToastUtil.cancelPodsNotificationByMiuiBt(context, device)
-        sendConnectionState("disconnected")
-        sendDisconnectedBroadcast(device)
-
-        _state.update { EarbudState() }
-        activeDevice = null
     }
 
     override fun setAncMode(mode: NoiseControlMode) {
@@ -797,10 +841,12 @@ object SoundcoreBackend : EarbudBackend {
             Log.d(TAG, "Skipping sendBattery: no valid non-zero earbud battery")
             return
         }
-        Log.i(TAG, "sendBattery: L=${battery.left?.battery}%(chg=${battery.left?.isCharging}) R=${battery.right?.battery}%(chg=${battery.right?.isCharging}) Case=${battery.case?.battery}%(chg=${battery.case?.isCharging}) isReady=${SoundcoreStateManager.isReady}")
+        val knownAncMode = resolveSoundcoreBatteryAncExtra(SoundcoreStateManager.isReady, _state.value.ancMode)
+        Log.i(TAG, "sendBattery: L=${battery.left?.battery}%(chg=${battery.left?.isCharging}) R=${battery.right?.battery}%(chg=${battery.right?.isCharging}) Case=${battery.case?.battery}%(chg=${battery.case?.isCharging}) isReady=${SoundcoreStateManager.isReady} anc=$knownAncMode")
         sendAppBroadcast(ctx, HuaweiPodsAction.ACTION_PODS_BATTERY_CHANGED) {
             putExtra("status", battery)
             putExtra("is_ready", SoundcoreStateManager.isReady)
+            knownAncMode?.let { putExtra("anc_status", it) }
             putBatteryExtras(battery)
         }
         sendExternalBroadcast(ctx, HuaweiPodsAction.ACTION_PODS_BATTERY_CHANGED) {
@@ -897,8 +943,12 @@ object SoundcoreBackend : EarbudBackend {
     private fun sendAppBroadcast(ctx: Context, action: String, fill: Intent.() -> Unit = {}) {
         val currentDevice = activeDevice
         val routeStr = encodeHuaweiDeviceRouteForBroadcast(activeRoute)
+        val sessionId = bottomPopupSessionId
         Intent(action).apply {
             putExtra("vendor", "soundcore")
+            if (sessionId.isNotEmpty()) {
+                putExtra(BottomPopupSessions.EXTRA_SESSION_ID, sessionId)
+            }
             putExtra(HuaweiPodsAction.EXTRA_EVENT_ELAPSED_REALTIME, SystemClock.elapsedRealtime())
             routeStr?.let { putExtra(HuaweiPodsAction.EXTRA_DEVICE_ROUTE, it) }
             currentDevice?.let {
@@ -911,6 +961,65 @@ object SoundcoreBackend : EarbudBackend {
             ctx.sendHeadsetAppBroadcast(this)
         }
     }
+
+    @SuppressLint("MissingPermission")
+    private fun maybeShowBottomPopup(
+        context: Context,
+        device: BluetoothDevice,
+    ) {
+        val generation: Long
+        val address: String
+        val route: HuaweiDeviceRoute
+        val sessionId: String
+        val deviceName: String
+        synchronized(sessionStateLock) {
+            if (!activeDevice?.address.equals(device.address, ignoreCase = true)) return
+            generation = sessionGenerationRef.get()
+            address = device.address
+            route = activeRoute
+            sessionId = bottomPopupSessionId
+            if (!bottomPopupAutoShowPolicy.claim(generation, ConfigManager.bottomPopupEnabled())) return
+            deviceName = runCatching { device.name ?: device.alias }.getOrNull()
+                ?: activeModel.displayName
+        }
+        runCatching {
+            val validator = BottomPopupSessions.createHostValidator(context) {
+                synchronized(sessionStateLock) {
+                    isCurrentSession(generation, address, route) &&
+                        bottomPopupSessionId == sessionId &&
+                        bottomPopupAutoShowPolicy.isAllowed(generation) &&
+                        ConfigManager.bottomPopupEnabled()
+                }
+            }
+            val token = BottomPopupSessions.requestLaunchToken(
+                context = context,
+                sessionId = sessionId,
+                address = address,
+                deviceName = deviceName,
+                route = route,
+                validator = validator,
+            ) ?: return
+            val intent = Intent().apply {
+                // Runs in Bluetooth UID; token is issued after verifying caller UID in BottomPopupSessionProvider.
+                setClassName(BuildConfig.APPLICATION_ID, BottomPopupActivity::class.java.name)
+                putExtra(BottomPopupSessions.EXTRA_LAUNCH_TOKEN, token)
+                addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+            }
+            context.startActivity(intent)
+        }.onSuccess {
+            Log.i(TAG, "Soundcore bottom popup requested route=$route")
+        }.onFailure {
+            Log.e(TAG, "Soundcore bottom popup launch failed safely route=$route", it)
+        }
+    }
+
+    private fun isCurrentSession(
+        generation: Long,
+        address: String,
+        route: HuaweiDeviceRoute,
+    ): Boolean = sessionGenerationRef.get() == generation &&
+        activeDevice?.address.equals(address, ignoreCase = true) &&
+        activeRoute == route
 
     private fun sendExternalBroadcast(ctx: Context, action: String, fill: Intent.() -> Unit = {}) {
         val currentDevice = activeDevice
@@ -947,3 +1056,8 @@ object SoundcoreBackend : EarbudBackend {
         }
     }
 }
+
+internal fun resolveSoundcoreBatteryAncExtra(
+    isReady: Boolean,
+    ancMode: NoiseControlMode,
+): Int? = ancMode.takeIf { isReady && it.isKnown() }?.broadcastStatus

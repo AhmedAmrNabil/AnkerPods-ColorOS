@@ -120,4 +120,28 @@ class PopupDeviceTargetTest {
             ),
         )
     }
+
+    @Test
+    fun `soundcore target formats title and matches broadcasts`() {
+        val scTarget = requireNotNull(
+            popupDeviceTargetOrNull(
+                address = "AA:BB:CC:DD:EE:FF",
+                deviceName = "soundcore Liberty 4 NC",
+                route = HuaweiDeviceRoute.SOUNDCORE_LIBERTY_4_NC,
+            ),
+        )
+        assertEquals("Soundcore Liberty 4 NC", formatPopupDeviceTitle(scTarget.deviceName, isSoundcore = true))
+        assertEquals("Soundcore Liberty 4 NC", formatPopupDeviceTitle("Liberty 4 NC", isSoundcore = true))
+        assertEquals("HUAWEI FreeBuds 6i", formatPopupDeviceTitle("HUAWEI FreeBuds 6i", isSoundcore = false))
+        assertTrue(
+            popupBroadcastMatchesTarget(
+                scTarget,
+                PopupBroadcastIdentity(
+                    address = scTarget.address,
+                    deviceName = scTarget.deviceName,
+                    route = HuaweiDeviceRoute.SOUNDCORE_LIBERTY_4_NC,
+                ),
+            ),
+        )
+    }
 }

@@ -48,6 +48,7 @@ import androidx.compose.ui.unit.sp
 import moe.chenxy.huaweipods.broadcast.HuaweiPodsBroadcastTrustPolicy
 import moe.chenxy.huaweipods.config.ConfigManager
 import moe.chenxy.huaweipods.pods.hasChargingCase
+import moe.chenxy.huaweipods.pods.isSoundcore
 import moe.chenxy.huaweipods.ui.AppTheme
 import moe.chenxy.huaweipods.ui.components.PodStatus
 import moe.chenxy.huaweipods.utils.PodImageLoader
@@ -283,7 +284,10 @@ private fun BottomPopupContent(
                 horizontalAlignment = Alignment.CenterHorizontally,
             ) {
                 Text(
-                    text = target.deviceName.ifEmpty { stringResource(R.string.app_name) },
+                    text = formatPopupDeviceTitle(
+                        rawName = target.deviceName.ifEmpty { stringResource(R.string.app_name) },
+                        isSoundcore = target.route.isSoundcore,
+                    ),
                     fontSize = 20.sp,
                     fontWeight = FontWeight.Bold,
                 )

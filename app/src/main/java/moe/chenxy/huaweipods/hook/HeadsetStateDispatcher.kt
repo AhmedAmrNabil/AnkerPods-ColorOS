@@ -328,10 +328,10 @@ object HeadsetStateDispatcher : HookContext() {
         val backend = moe.chenxy.huaweipods.backend.EarbudBackendManager.getBackend(device)
         val sessionGeneration = backend.audioSessionGeneration()
 
-        val onProfilesResolved: (Int?, Int?) -> Unit = { a2dp: Int?, hfp: Int? ->
+        queryColorOsLiveAlertAudioProfiles(context, address) { a2dp, hfp ->
             runCatching {
                 if (!acceptingCallbacks || !audioProbes.accepts(token) ||
-                    backend.audioSessionGeneration() != sessionGeneration) return@runCatching
+                    backend.audioSessionGeneration() != sessionGeneration) return@queryColorOsLiveAlertAudioProfiles
                 val adapterEnabled = runCatching { context.getSystemService(BluetoothManager::class.java)?.adapter?.isEnabled }
                     .getOrNull()
                 if (savedState != null && moe.chenxy.huaweipods.broadcast.headsetRecoveryShouldClear(a2dp, hfp, adapterEnabled == false)) {
@@ -343,7 +343,7 @@ object HeadsetStateDispatcher : HookContext() {
                             putExtra(HuaweiPodsAction.EXTRA_EVENT_ELAPSED_REALTIME, SystemClock.elapsedRealtime())
                         })
                 }
-                if (adapterEnabled == false) { endAudioSession(context); return@runCatching }
+                if (adapterEnabled == false) { endAudioSession(context); return@queryColorOsLiveAlertAudioProfiles }
                 val decision = HeadsetAudioSessionPolicy.decide(backend.audioSessionAddress(), address,
                     profile, state, a2dp, hfp, restore)
                 if (a2dp == BluetoothProfile.STATE_CONNECTED) connectedA2dpAddresses.add(address.uppercase())
@@ -362,31 +362,12 @@ object HeadsetStateDispatcher : HookContext() {
                     }
                     AudioSessionDecision.DISCONNECT -> {
                         connectedHuaweiA2dpAddresses.remove(address.uppercase())
-                        moe.chenxy.huaweipods.backend.EarbudBackendManager.getBackend(device).disconnect(context, device)
+                        backend.disconnect(context, device)
                         if (connectedHuaweiA2dpAddresses.isEmpty()) { stopIconWatchdog(); setHeadsetIcon(context, false, "audio-disconnected") }
                     }
                     AudioSessionDecision.IGNORE -> Unit
                 }
             }.onFailure { Log.w("HuaweiPods", "Audio Profile session update failed without interrupting Bluetooth", it) }
-        }
-
-        // Direct state check inside Bluetooth process to avoid getProfileProxy deadlock/timeout
-        val a2dpDirect = when {
-            profile == BluetoothProfile.A2DP -> state
-            a2dpService != null -> runCatching { callMethod(a2dpService, "getConnectionState", device) as? Int }.getOrNull()
-            device.address.uppercase() in connectedA2dpAddresses -> BluetoothProfile.STATE_CONNECTED
-            isDeviceConnected(device) -> BluetoothProfile.STATE_CONNECTED
-            else -> null
-        }
-        val hfpDirect = when {
-            profile == BluetoothProfile.HEADSET -> state
-            else -> null
-        }
-
-        if (a2dpDirect != null || hfpDirect != null) {
-            onProfilesResolved(a2dpDirect, hfpDirect)
-        } else {
-            queryColorOsLiveAlertAudioProfiles(context, address, onProfilesResolved)
         }
     }
 

@@ -19,6 +19,12 @@ data class SoundcoreInboundPacket(
     }
 }
 
+sealed interface SoundcoreInboundParseResult {
+    data class Packet(val packet: SoundcoreInboundPacket, val consumed: Int) : SoundcoreInboundParseResult
+    data class Discard(val count: Int) : SoundcoreInboundParseResult
+    data object NeedMore : SoundcoreInboundParseResult
+}
+
 data class SoundcoreStateUpdate(
     val battery: BatteryParams,
     val ancMode: NoiseControlMode,
@@ -48,6 +54,7 @@ object SoundcorePacket {
 
     const val CMD_REQUEST_STATE = 0x0101 // [0x01, 0x01]
     const val CMD_STATE_UPDATE = 0x0101  // [0x01, 0x01]
+    const val CMD_TWS_STATUS = 0x0201    // [0x01, 0x02]
     const val CMD_BATTERY_LEVEL = 0x0301 // [0x01, 0x03]
     const val CMD_BATTERY_CHARGING = 0x0401 // [0x01, 0x04]
     const val CMD_SOUND_MODES_INBOUND = 0x0106 // [0x06, 0x01]
@@ -317,61 +324,118 @@ object SoundcorePacket {
      * Returns a pair of (parsed packet, consumed bytes count) or null if buffer is incomplete.
      */
     fun parseInbound(buffer: ByteArray, length: Int): Pair<SoundcoreInboundPacket, Int>? {
-        if (length < 10) return null
+        return when (val step = parseInboundStep(buffer, length)) {
+            is SoundcoreInboundParseResult.Packet -> Pair(step.packet, step.consumed)
+            is SoundcoreInboundParseResult.Discard, SoundcoreInboundParseResult.NeedMore -> null
+        }
+    }
 
-        // Look for inbound header: 0x09, 0xff, 0x00, 0x00, 0x01
-        var headerIndex = -1
-        for (i in 0..(length - 10)) {
+    /**
+     * Streaming inbound packet parser that explicitly tells the reader loop when corrupt headers
+     * or leading garbage bytes should be discarded so bad frames never stall subsequent packets.
+     */
+    fun parseInboundStep(buffer: ByteArray, length: Int): SoundcoreInboundParseResult {
+        if (length <= 0) return SoundcoreInboundParseResult.NeedMore
+
+        var searchFrom = 0
+        while (searchFrom <= length - INBOUND_HEADER.size) {
+            val headerIndex = findInboundHeader(buffer, searchFrom, length)
+            if (headerIndex == -1) {
+                val tailKeep = partialHeaderSuffixLength(buffer, length)
+                val discard = length - tailKeep
+                return if (discard > 0) {
+                    SoundcoreInboundParseResult.Discard(discard)
+                } else {
+                    SoundcoreInboundParseResult.NeedMore
+                }
+            }
+
+            val remaining = length - headerIndex
+            if (remaining < 10) {
+                return if (headerIndex > 0) {
+                    SoundcoreInboundParseResult.Discard(headerIndex)
+                } else {
+                    SoundcoreInboundParseResult.NeedMore
+                }
+            }
+
+            val cmd0 = buffer[headerIndex + 5].toInt() and 0xFF
+            val cmd1 = buffer[headerIndex + 6].toInt() and 0xFF
+            val command = cmd0 or (cmd1 shl 8)
+
+            val packetLength = (buffer[headerIndex + 7].toInt() and 0xFF) or
+                ((buffer[headerIndex + 8].toInt() and 0xFF) shl 8)
+
+            if (packetLength < 10 || packetLength > 1024) {
+                // Invalid length: advance past this header byte and keep scanning so stream recovers
+                searchFrom = headerIndex + 1
+                continue
+            }
+
+            if (remaining < packetLength) {
+                return if (headerIndex > 0) {
+                    SoundcoreInboundParseResult.Discard(headerIndex)
+                } else {
+                    SoundcoreInboundParseResult.NeedMore
+                }
+            }
+
+            val expectedChecksum = buffer[headerIndex + packetLength - 1]
+            val actualChecksum = calculateChecksum(buffer, headerIndex, packetLength - 1)
+            if (expectedChecksum != actualChecksum) {
+                // Corrupt packet or false-positive magic sequence: skip past this byte and keep scanning
+                searchFrom = headerIndex + 1
+                continue
+            }
+
+            val bodyLength = packetLength - 10
+            val body = ByteArray(bodyLength)
+            if (bodyLength > 0) {
+                System.arraycopy(buffer, headerIndex + 9, body, 0, bodyLength)
+            }
+
+            val consumed = headerIndex + packetLength
+            return SoundcoreInboundParseResult.Packet(SoundcoreInboundPacket(command, body), consumed)
+        }
+
+        val tailKeep = partialHeaderSuffixLength(buffer, length)
+        val discard = length - tailKeep
+        return if (discard > 0) {
+            SoundcoreInboundParseResult.Discard(discard)
+        } else {
+            SoundcoreInboundParseResult.NeedMore
+        }
+    }
+
+    private fun findInboundHeader(buffer: ByteArray, fromIndex: Int, length: Int): Int {
+        val lastStart = length - INBOUND_HEADER.size
+        for (i in fromIndex..lastStart) {
             if (buffer[i] == INBOUND_HEADER[0] &&
                 buffer[i + 1] == INBOUND_HEADER[1] &&
                 buffer[i + 2] == INBOUND_HEADER[2] &&
                 buffer[i + 3] == INBOUND_HEADER[3] &&
                 buffer[i + 4] == INBOUND_HEADER[4]
             ) {
-                headerIndex = i
-                break
+                return i
             }
         }
+        return -1
+    }
 
-        if (headerIndex == -1) return null
-
-        val packetStart = headerIndex
-        val remaining = length - packetStart
-        if (remaining < 10) return null
-
-        val cmd0 = buffer[packetStart + 5].toInt() and 0xFF
-        val cmd1 = buffer[packetStart + 6].toInt() and 0xFF
-        val command = cmd0 or (cmd1 shl 8)
-
-        val packetLength = (buffer[packetStart + 7].toInt() and 0xFF) or
-                ((buffer[packetStart + 8].toInt() and 0xFF) shl 8)
-
-        if (packetLength < 10 || packetLength > 1024) {
-            // Invalid length, skip header
-            return null
+    private fun partialHeaderSuffixLength(buffer: ByteArray, length: Int): Int {
+        val maxPrefix = minOf(length, INBOUND_HEADER.size - 1)
+        for (keep in maxPrefix downTo 1) {
+            val start = length - keep
+            var matched = true
+            for (j in 0 until keep) {
+                if (buffer[start + j] != INBOUND_HEADER[j]) {
+                    matched = false
+                    break
+                }
+            }
+            if (matched) return keep
         }
-
-        if (remaining < packetLength) {
-            // Incomplete packet in buffer
-            return null
-        }
-
-        // Validate checksum
-        val expectedChecksum = buffer[packetStart + packetLength - 1]
-        val actualChecksum = calculateChecksum(buffer, packetStart, packetLength - 1)
-        if (expectedChecksum != actualChecksum) {
-            // Checksum failed, corrupt packet
-            return null
-        }
-
-        val bodyLength = packetLength - 10
-        val body = ByteArray(bodyLength)
-        if (bodyLength > 0) {
-            System.arraycopy(buffer, packetStart + 9, body, 0, bodyLength)
-        }
-
-        val consumed = packetStart + packetLength
-        return Pair(SoundcoreInboundPacket(command, body), consumed)
+        return 0
     }
 
     private fun levelToPercent(level: Int, maxLevel: Int = 5): Int {

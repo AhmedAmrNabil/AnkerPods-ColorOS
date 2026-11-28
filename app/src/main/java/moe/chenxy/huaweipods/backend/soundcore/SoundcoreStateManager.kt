@@ -21,6 +21,10 @@ object SoundcoreStateManager {
         private set
     var rightBattery: Int = 100
         private set
+    var isLeftConnected: Boolean = false
+        private set
+    var isRightConnected: Boolean = false
+        private set
     var isLeftCharging: Boolean = false
         private set
     var isRightCharging: Boolean = false
@@ -121,6 +125,9 @@ object SoundcoreStateManager {
                 if (body.size > 128) {
                     wearDetection = (body[128].toInt() and 0xFF) == 1
                 }
+                if (body.size > 133) {
+                    ldac = (body[133].toInt() and 0xFF) == 1
+                }
                 gamingMode = null
                 SoundcorePacket.parseButtonConfiguration(
                     body = body,
@@ -219,12 +226,24 @@ object SoundcoreStateManager {
 
     /**
      * Updates battery levels from DualBatteryLevel packet body (cmd [0x01, 0x03]).
+     * Preserves existing charging and case states since DualBatteryLevel carries only L/R levels.
      */
     fun updateFromDualBatteryLevel(body: ByteArray): Boolean {
         if (body.size < 2) return false
         val rawL = body[0].toInt() and 0xFF
         val rawR = body[1].toInt() and 0xFF
-        return processBatteryReading(rawL, rawR, 255, isLeftCharging, isRightCharging, false)
+        val parsedL = levelToPercent(rawL)
+        val parsedR = levelToPercent(rawR)
+        val validL = rawL != 255 && parsedL in 0..100
+        val validR = rawR != 255 && parsedR in 0..100
+        if (!validL && !validR) return false
+
+        isLeftConnected = validL
+        isRightConnected = validR
+        if (validL) leftBattery = parsedL else isLeftCharging = false
+        if (validR) rightBattery = parsedR else isRightCharging = false
+        isReady = true
+        return true
     }
 
     /**
@@ -253,11 +272,13 @@ object SoundcoreStateManager {
         val parsedL = levelToPercent(rawL)
         val parsedR = levelToPercent(rawR)
 
-        // 1. Mandatory Gate: L & R must be valid (not 255)
+        // 1. Mandatory Gate: at least L or R must be valid (not 255)
         val validL = rawL != 255 && parsedL in 0..100
         val validR = rawR != 255 && parsedR in 0..100
 
         if (validL || validR) {
+            isLeftConnected = validL
+            isRightConnected = validR
             if (validL) leftBattery = parsedL
             if (validR) rightBattery = parsedR
 
@@ -268,8 +289,8 @@ object SoundcoreStateManager {
                 isLeftCharging = false
                 isRightCharging = false
             } else {
-                if (validL) isLeftCharging = leftChg
-                if (validR) isRightCharging = rightChg
+                isLeftCharging = validL && leftChg
+                isRightCharging = validR && rightChg
             }
             isReady = true
         } else {
@@ -300,24 +321,25 @@ object SoundcoreStateManager {
     }
 
     fun toBatteryParams(): BatteryParams {
+        val knownCase = cachedCase
         return BatteryParams(
             left = PodParams(
-                battery = leftBattery,
-                isCharging = isLeftCharging,
-                isConnected = true,
-                rawStatus = leftBattery,
+                battery = if (isLeftConnected) leftBattery else 0,
+                isCharging = isLeftConnected && isLeftCharging,
+                isConnected = isLeftConnected,
+                rawStatus = if (isLeftConnected) leftBattery else 255,
             ),
             right = PodParams(
-                battery = rightBattery,
-                isCharging = isRightCharging,
-                isConnected = true,
-                rawStatus = rightBattery,
+                battery = if (isRightConnected) rightBattery else 0,
+                isCharging = isRightConnected && isRightCharging,
+                isConnected = isRightConnected,
+                rawStatus = if (isRightConnected) rightBattery else 255,
             ),
             case = PodParams(
-                battery = caseBattery,
-                isCharging = isCaseCharging,
-                isConnected = true,
-                rawStatus = caseBattery,
+                battery = knownCase ?: 0,
+                isCharging = knownCase != null && isCaseCharging,
+                isConnected = knownCase != null,
+                rawStatus = knownCase ?: 255,
             ),
         )
     }
@@ -325,6 +347,8 @@ object SoundcoreStateManager {
     fun onDisconnect() {
         isReady = false
         cachedCase = null
+        isLeftConnected = false
+        isRightConnected = false
         isLeftCharging = false
         isRightCharging = false
         isCaseCharging = false

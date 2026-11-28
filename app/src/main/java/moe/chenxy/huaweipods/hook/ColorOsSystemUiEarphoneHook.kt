@@ -10,7 +10,6 @@ import android.content.Intent
 import android.content.IntentFilter
 import android.media.AudioDeviceInfo
 import android.media.AudioManager
-import android.media.Spatializer
 import android.os.Handler
 import android.os.Looper
 import android.os.SystemClock
@@ -25,6 +24,7 @@ import moe.chenxy.huaweipods.pods.NoiseControlMode
 import moe.chenxy.huaweipods.pods.displayName
 import moe.chenxy.huaweipods.pods.resolveHuaweiDeviceRoute
 import moe.chenxy.huaweipods.pods.supportsAnc
+import moe.chenxy.huaweipods.pods.supportsSurroundSound
 import moe.chenxy.huaweipods.pods.supportsTransparency
 import moe.chenxy.huaweipods.pods.isSupported
 import moe.chenxy.huaweipods.utils.miuiStrongToast.data.HuaweiPodsAction
@@ -32,9 +32,9 @@ import moe.chenxy.huaweipods.utils.miuiStrongToast.data.addHuaweiPodsAction
 import moe.chenxy.huaweipods.utils.miuiStrongToast.data.sendIdentitySharingBroadcast
 
 /**
- * Exposes connected Soundcore & Huawei ANC/Spatial Audio capabilities to SystemUI's
+ * Exposes connected Soundcore & Huawei ANC / 3D Surround capabilities to SystemUI's
  * Quick Settings Volume Detail Panel (`EarphoneController`), so expanding the volume
- * slider shows the Noise Reduction and Spatial Audio tiles alongside Silent Mode.
+ * slider shows the Noise Reduction and Spatial Audio (3D Surround) tiles alongside Silent Mode.
  */
 @SuppressLint("MissingPermission")
 internal object ColorOsSystemUiEarphoneHook : HookContext() {
@@ -57,13 +57,13 @@ internal object ColorOsSystemUiEarphoneHook : HookContext() {
     private val controllers = Collections.newSetFromMap(WeakHashMap<Any, Boolean>())
     private val latestAncModes = ConcurrentHashMap<String, NoiseControlMode>()
     private val latestAncAdaptive = ConcurrentHashMap<String, Boolean>()
+    private val latestSurroundStates = ConcurrentHashMap<String, Boolean>()
     private val ownedAddresses = ConcurrentHashMap<String, String>()
     private val ownedSupportTypes = ConcurrentHashMap<String, Map<String, List<Int>>>()
 
     @Volatile private var stopped = false
     @Volatile private var appContext: Context? = null
     @Volatile private var stateReceiver: BroadcastReceiver? = null
-    @Volatile private var spatializerListener: Spatializer.OnSpatializerStateChangedListener? = null
     @Volatile private var lastRefreshRequestAt = 0L
 
     private data class SupportedHeadset(
@@ -71,6 +71,7 @@ internal object ColorOsSystemUiEarphoneHook : HookContext() {
         val name: String,
         val supportsAnc: Boolean,
         val supportsTransparency: Boolean,
+        val supportsSurroundSound: Boolean,
     )
 
     override fun onHook() {
@@ -99,18 +100,11 @@ internal object ColorOsSystemUiEarphoneHook : HookContext() {
         if (ctx != null && receiver != null) {
             runCatching { ctx.unregisterReceiver(receiver) }
         }
-        val listener = spatializerListener
-        spatializerListener = null
-        if (ctx != null && listener != null) {
-            runCatching {
-                val audioManager = ctx.getSystemService(Context.AUDIO_SERVICE) as? AudioManager
-                audioManager?.spatializer?.removeOnSpatializerStateChangedListener(listener)
-            }
-        }
         clearOwnedActiveDevices()
         synchronized(controllers) { controllers.clear() }
         latestAncModes.clear()
         latestAncAdaptive.clear()
+        latestSurroundStates.clear()
         ownedAddresses.clear()
         ownedSupportTypes.clear()
         appContext = null
@@ -122,9 +116,6 @@ internal object ColorOsSystemUiEarphoneHook : HookContext() {
         appContext = app
         if (stateReceiver == null) {
             registerStateReceiver(app)
-        }
-        if (spatializerListener == null) {
-            registerSpatializerListener(app)
         }
     }
 
@@ -182,10 +173,14 @@ internal object ColorOsSystemUiEarphoneHook : HookContext() {
             hookBefore(method) {
                 val addr = args.firstOrNull() as? String ?: return@hookBefore
                 if (isOwnedAddress(addr)) {
-                    val controller = instance ?: return@hookBefore
-                    ensureSupportTypePresent(controller, addr, "spatial")
-                    val ctx = controllerContext(controller)
-                    result = if (isSpatialAudioEnabled(ctx)) 1 else 0
+                    val upper = addr.uppercase()
+                    if (ownedSupportTypes[upper]?.containsKey("spatial") == true) {
+                        val controller = instance ?: return@hookBefore
+                        ensureSupportTypePresent(controller, addr, "spatial")
+                        result = if (latestSurroundStates[upper] == true) 1 else 0
+                    } else {
+                        result = 0
+                    }
                 }
             }
         }.onFailure { Log.w(TAG, "EarphoneController.getSpatialAudioType hook unavailable", it) }
@@ -218,7 +213,7 @@ internal object ColorOsSystemUiEarphoneHook : HookContext() {
                 val typeValue = args.getOrNull(1) as? Int ?: return@hookBefore
                 val addr = activeDeviceAddress(active) ?: return@hookBefore
                 if (isOwnedAddress(addr)) {
-                    applySpatialAudioSelection(controllerContext(instance), typeValue != 0)
+                    applySurroundSoundSelection(controllerContext(instance), addr, typeValue != 0)
                     result = Unit
                 }
             }
@@ -243,7 +238,7 @@ internal object ColorOsSystemUiEarphoneHook : HookContext() {
                         result = Unit
                     }
                     METHOD_SPATIAL -> {
-                        applySpatialAudioSelection(controllerContext(instance), value != 0)
+                        applySurroundSoundSelection(controllerContext(instance), addr, value != 0)
                         result = Unit
                     }
                 }
@@ -321,15 +316,14 @@ internal object ColorOsSystemUiEarphoneHook : HookContext() {
             }
             supportType["noise"] = modes
         }
-        val audioManager = ctx.getSystemService(Context.AUDIO_SERVICE) as? AudioManager
-        if (isSpatialAudioAvailable(audioManager)) {
+        if (headset.supportsSurroundSound) {
             supportType["spatial"] = listOf(0, 1)
         }
         if (supportType.isEmpty()) return
 
         ownedAddresses[upper] = headset.name
         ownedSupportTypes[upper] = supportType
-        requestCurrentStatus(ctx)
+        requestCurrentStatus(ctx, headset.address.takeIf { headset.supportsSurroundSound })
 
         if (currentAddr == null || !currentAddr.equals(headset.address, ignoreCase = true) || current == null) {
             val activeObj = runCatching {
@@ -347,7 +341,10 @@ internal object ColorOsSystemUiEarphoneHook : HookContext() {
             val map = runCatching {
                 current.javaClass.getDeclaredMethod("getSupportType").invoke(current) as? MutableMap<String, List<Int>>
             }.getOrNull()
-            map?.putAll(supportType)
+            if (map != null) {
+                map.keys.retainAll(supportType.keys)
+                map.putAll(supportType)
+            }
         }
 
         if (headset.supportsAnc && currentEarState(controller, controllerCls) == 0) {
@@ -388,12 +385,14 @@ internal object ColorOsSystemUiEarphoneHook : HookContext() {
         if (!isSoundcore && !route.isSupported) return null
         val supportsAnc = isSoundcore || route.supportsAnc
         val supportsTransparency = isSoundcore || route.supportsTransparency
+        val supportsSurroundSound = route.supportsSurroundSound
         val displayName = name.ifBlank { route.displayName }
         return SupportedHeadset(
             address = addr,
             name = displayName,
             supportsAnc = supportsAnc,
             supportsTransparency = supportsTransparency,
+            supportsSurroundSound = supportsSurroundSound,
         )
     }
 
@@ -458,60 +457,21 @@ internal object ColorOsSystemUiEarphoneHook : HookContext() {
         runCatching { ctx.sendIdentitySharingBroadcast(Intent(intent).apply { setPackage(BLUETOOTH_PACKAGE) }) }
     }
 
-    private fun applySpatialAudioSelection(context: Context?, enabled: Boolean) {
-        val ctx = context ?: appContext ?: return
-        val audioManager = ctx.getSystemService(Context.AUDIO_SERVICE) as? AudioManager ?: return
-        runCatching {
-            audioManager.setParameters("OPLUS_AUDIO_SET_SPATIALIZER_AUDIO;setEnabled;$enabled")
-        }.onFailure { Log.w(TAG, "OPLUS_AUDIO_SET_SPATIALIZER_AUDIO failed", it) }
-
-        // Also update Android Spatializer compatible A2DP device list if SystemUI permits it (@SystemApi).
-        runCatching {
-            val spatializer = audioManager.spatializer
-            val hasA2dp = audioManager.getDevices(AudioManager.GET_DEVICES_OUTPUTS)
-                .any { it.type == AudioDeviceInfo.TYPE_BLUETOOTH_A2DP }
-            if (hasA2dp) {
-                val attrCls = Class.forName("android.media.AudioDeviceAttributes")
-                val roleOutput = attrCls.getField("ROLE_OUTPUT").getInt(null)
-                val attr = attrCls.getConstructor(
-                    Int::class.javaPrimitiveType!!,
-                    Int::class.javaPrimitiveType!!,
-                    String::class.java,
-                ).newInstance(roleOutput, AudioDeviceInfo.TYPE_BLUETOOTH_A2DP, "")
-                val methodName = if (enabled) "addCompatibleAudioDevice" else "removeCompatibleAudioDevice"
-                spatializer.javaClass.getMethod(methodName, attrCls).invoke(spatializer, attr)
-            }
+    private fun applySurroundSoundSelection(context: Context?, address: String, enabled: Boolean) {
+        val upper = address.uppercase()
+        if (ownedSupportTypes[upper]?.containsKey("spatial") != true) {
+            return
         }
+        latestSurroundStates[upper] = enabled
         notifySpatialAudioChanged()
-    }
 
-    private fun isSpatialAudioAvailable(audioManager: AudioManager?): Boolean {
-        val spatializer = audioManager?.spatializer ?: return false
-        return runCatching { spatializer.isAvailable }.getOrDefault(false)
-    }
-
-    private fun isSpatialAudioEnabled(context: Context?): Boolean {
-        val audioManager = context?.getSystemService(Context.AUDIO_SERVICE) as? AudioManager ?: return false
-        val spatializer = audioManager.spatializer
-        return runCatching { spatializer.isAvailable && spatializer.isEnabled }.getOrDefault(false)
-    }
-
-    private fun registerSpatializerListener(context: Context) {
-        val audioManager = context.getSystemService(Context.AUDIO_SERVICE) as? AudioManager ?: return
-        val spatializer = audioManager.spatializer
-        val listener = object : Spatializer.OnSpatializerStateChangedListener {
-            override fun onSpatializerEnabledChanged(spat: Spatializer, enabled: Boolean) {
-                notifySpatialAudioChanged()
-            }
-
-            override fun onSpatializerAvailableChanged(spat: Spatializer, available: Boolean) {
-                notifySpatialAudioChanged()
-            }
+        val ctx = context ?: appContext ?: return
+        val intent = Intent(HuaweiPodsAction.ACTION_SOUNDCORE_SURROUND_SET).apply {
+            putExtra("address", address)
+            putExtra(HuaweiPodsAction.EXTRA_SOUNDCORE_SURROUND_ENABLED, enabled)
+            addFlags(Intent.FLAG_RECEIVER_FOREGROUND)
         }
-        runCatching {
-            spatializer.addOnSpatializerStateChangedListener({ r -> main.post(r) }, listener)
-            spatializerListener = listener
-        }
+        runCatching { ctx.sendIdentitySharingBroadcast(Intent(intent).apply { setPackage(BLUETOOTH_PACKAGE) }) }
     }
 
     private fun registerStateReceiver(context: Context) {
@@ -519,7 +479,7 @@ internal object ColorOsSystemUiEarphoneHook : HookContext() {
             override fun onReceive(context: Context, intent: Intent) {
                 val trusted = runCatching {
                     context.packageManager.getPackagesForUid(sentFromUid)?.any { sender ->
-                        HuaweiPodsBroadcastTrustPolicy.shouldAcceptMyDevicesStateBroadcast(
+                        HuaweiPodsBroadcastTrustPolicy.shouldAcceptSystemUiEarphoneStateBroadcast(
                             intent.action,
                             sender,
                         )
@@ -537,6 +497,16 @@ internal object ColorOsSystemUiEarphoneHook : HookContext() {
                         latestAncAdaptive[address] = intent.getBooleanExtra("is_adaptive", false)
                         notifyNoiseReductionChanged()
                     }
+                    HuaweiPodsAction.ACTION_SOUNDCORE_SURROUND_CHANGED -> {
+                        if (!intent.hasExtra(HuaweiPodsAction.EXTRA_SOUNDCORE_SURROUND_ENABLED)) return
+                        val enabled = intent.getBooleanExtra(
+                            HuaweiPodsAction.EXTRA_SOUNDCORE_SURROUND_ENABLED,
+                            false,
+                        )
+                        if (latestSurroundStates.put(address, enabled) != enabled) {
+                            notifySpatialAudioChanged()
+                        }
+                    }
                     HuaweiPodsAction.ACTION_PODS_BATTERY_CHANGED -> {
                         if (intent.hasExtra("anc_status")) {
                             val mode = NoiseControlMode.fromBroadcastStatus(
@@ -552,8 +522,10 @@ internal object ColorOsSystemUiEarphoneHook : HookContext() {
                     HuaweiPodsAction.ACTION_PODS_DISCONNECTED -> {
                         latestAncModes.remove(address)
                         latestAncAdaptive.remove(address)
+                        latestSurroundStates.remove(address)
                         ownedAddresses.remove(address)
                         ownedSupportTypes.remove(address)
+                        notifySpatialAudioChanged()
                         refreshControllers()
                     }
                 }
@@ -564,6 +536,7 @@ internal object ColorOsSystemUiEarphoneHook : HookContext() {
                 receiver,
                 IntentFilter().apply {
                     addHuaweiPodsAction(HuaweiPodsAction.ACTION_PODS_ANC_CHANGED)
+                    addHuaweiPodsAction(HuaweiPodsAction.ACTION_SOUNDCORE_SURROUND_CHANGED)
                     addHuaweiPodsAction(HuaweiPodsAction.ACTION_PODS_BATTERY_CHANGED)
                     addHuaweiPodsAction(HuaweiPodsAction.ACTION_PODS_DISCONNECTED)
                 },
@@ -573,7 +546,7 @@ internal object ColorOsSystemUiEarphoneHook : HookContext() {
         }.onFailure { Log.w(TAG, "Unable to register EarphoneController state receiver", it) }
     }
 
-    private fun requestCurrentStatus(context: Context) {
+    private fun requestCurrentStatus(context: Context, surroundAddress: String? = null) {
         val now = SystemClock.elapsedRealtime()
         if (now - lastRefreshRequestAt < 1500L) return
         lastRefreshRequestAt = now
@@ -582,6 +555,15 @@ internal object ColorOsSystemUiEarphoneHook : HookContext() {
                 setPackage(BLUETOOTH_PACKAGE)
                 addFlags(Intent.FLAG_RECEIVER_FOREGROUND)
             })
+        }
+        if (!surroundAddress.isNullOrBlank() && !latestSurroundStates.containsKey(surroundAddress.uppercase())) {
+            runCatching {
+                context.sendIdentitySharingBroadcast(Intent(HuaweiPodsAction.ACTION_SOUNDCORE_SURROUND_REFRESH).apply {
+                    setPackage(BLUETOOTH_PACKAGE)
+                    putExtra("address", surroundAddress)
+                    addFlags(Intent.FLAG_RECEIVER_FOREGROUND)
+                })
+            }
         }
     }
 

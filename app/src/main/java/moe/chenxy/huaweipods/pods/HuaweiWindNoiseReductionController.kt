@@ -2,6 +2,9 @@ package moe.chenxy.huaweipods.pods
 
 import android.bluetooth.BluetoothDevice
 import android.content.Context
+import android.content.Intent
+import moe.chenxy.huaweipods.utils.miuiStrongToast.data.HuaweiPodsAction
+import moe.chenxy.huaweipods.utils.miuiStrongToast.data.sendIdentitySharingBroadcast
 
 /** FreeBuds SE 4 ANC 防风噪开关，协议来自 000169/02 实机抓包。 */
 object HuaweiWindNoiseReductionController {
@@ -20,7 +23,13 @@ object HuaweiWindNoiseReductionController {
             return
         }
         if (route.isSoundcore) {
-            onState(moe.chenxy.huaweipods.backend.soundcore.SoundcoreStateManager.windNoiseReduction)
+            (context.applicationContext ?: context).sendIdentitySharingBroadcast(
+                Intent(HuaweiPodsAction.ACTION_SOUNDCORE_AUDIO_SETTINGS_REFRESH).apply {
+                    setPackage("com.android.bluetooth")
+                    putExtra("address", device.address)
+                    addFlags(Intent.FLAG_RECEIVER_FOREGROUND)
+                },
+            )
             return
         }
         if (HuaweiSharedControlClient.usesSharedConnection(context, route)) {
@@ -55,9 +64,14 @@ object HuaweiWindNoiseReductionController {
             return
         }
         if (route.isSoundcore) {
-            moe.chenxy.huaweipods.backend.soundcore.SoundcoreBackend.setWindNoiseReduction(enabled)
-            onState(enabled)
-            onComplete(true)
+            (context.applicationContext ?: context).sendIdentitySharingBroadcast(
+                Intent(HuaweiPodsAction.ACTION_SOUNDCORE_WIND_NOISE_SET).apply {
+                    setPackage("com.android.bluetooth")
+                    putExtra("address", device.address)
+                    putExtra(HuaweiPodsAction.EXTRA_SOUNDCORE_WIND_NOISE, enabled)
+                    addFlags(Intent.FLAG_RECEIVER_FOREGROUND)
+                },
+            )
             return
         }
         if (HuaweiSharedControlClient.usesSharedConnection(context, route)) {

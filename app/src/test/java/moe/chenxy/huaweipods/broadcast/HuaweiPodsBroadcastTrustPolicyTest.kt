@@ -450,4 +450,61 @@ class HuaweiPodsBroadcastTrustPolicyTest {
             ),
         )
     }
+
+    @Test
+    fun `soundcore audio, surround, and ldac actions stay in strict domains`() {
+        listOf(
+            HuaweiPodsAction.ACTION_SOUNDCORE_LDAC_SET,
+            HuaweiPodsAction.ACTION_SOUNDCORE_LDAC_REFRESH,
+            HuaweiPodsAction.ACTION_SOUNDCORE_SURROUND_SET,
+            HuaweiPodsAction.ACTION_SOUNDCORE_SURROUND_REFRESH,
+            HuaweiPodsAction.ACTION_SOUNDCORE_AUDIO_SETTINGS_REFRESH,
+            HuaweiPodsAction.ACTION_SOUNDCORE_ENVIRONMENT_DETECTION_SET,
+            HuaweiPodsAction.ACTION_SOUNDCORE_TRANSPARENCY_MODE_SET,
+            HuaweiPodsAction.ACTION_SOUNDCORE_WIND_NOISE_SET,
+        ).forEach { action ->
+            assertEquals(BroadcastActionDomain.APP_CONTROL, HuaweiPodsBroadcastTrustPolicy.resolveDomain(action))
+            assertTrue(HuaweiPodsBroadcastTrustPolicy.shouldAcceptBroadcast(action, HuaweiPodsBroadcastTrustPolicy.PACKAGE_APP))
+            assertFalse(HuaweiPodsBroadcastTrustPolicy.shouldAcceptBroadcast(action, "com.random.sender"))
+            assertFalse(HuaweiPodsBroadcastTrustPolicy.shouldAcceptBroadcast(action, null))
+        }
+        listOf(
+            HuaweiPodsAction.ACTION_SOUNDCORE_LDAC_CHANGED,
+            HuaweiPodsAction.ACTION_SOUNDCORE_SURROUND_CHANGED,
+            HuaweiPodsAction.ACTION_SOUNDCORE_AUDIO_SETTINGS_CHANGED,
+        ).forEach { action ->
+            assertEquals(BroadcastActionDomain.BLUETOOTH_STATE, HuaweiPodsBroadcastTrustPolicy.resolveDomain(action))
+            assertTrue(HuaweiPodsBroadcastTrustPolicy.shouldAcceptBroadcast(action, HuaweiPodsBroadcastTrustPolicy.PACKAGE_BLUETOOTH))
+            assertFalse(HuaweiPodsBroadcastTrustPolicy.shouldAcceptBroadcast(action, HuaweiPodsBroadcastTrustPolicy.PACKAGE_APP))
+            assertFalse(HuaweiPodsBroadcastTrustPolicy.shouldAcceptBroadcast(action, null))
+        }
+    }
+
+    @Test
+    fun `systemui earphone hook accepts bluetooth anc and surround state only from bluetooth`() {
+        assertTrue(
+            HuaweiPodsBroadcastTrustPolicy.shouldAcceptSystemUiEarphoneStateBroadcast(
+                HuaweiPodsAction.ACTION_SOUNDCORE_SURROUND_CHANGED,
+                HuaweiPodsBroadcastTrustPolicy.PACKAGE_BLUETOOTH,
+            ),
+        )
+        assertTrue(
+            HuaweiPodsBroadcastTrustPolicy.shouldAcceptSystemUiEarphoneStateBroadcast(
+                HuaweiPodsAction.ACTION_PODS_ANC_CHANGED,
+                HuaweiPodsBroadcastTrustPolicy.PACKAGE_BLUETOOTH,
+            ),
+        )
+        assertFalse(
+            HuaweiPodsBroadcastTrustPolicy.shouldAcceptSystemUiEarphoneStateBroadcast(
+                HuaweiPodsAction.ACTION_SOUNDCORE_SURROUND_CHANGED,
+                HuaweiPodsBroadcastTrustPolicy.PACKAGE_APP,
+            ),
+        )
+        assertFalse(
+            HuaweiPodsBroadcastTrustPolicy.shouldAcceptSystemUiEarphoneStateBroadcast(
+                HuaweiPodsAction.ACTION_SOUNDCORE_SURROUND_SET,
+                HuaweiPodsBroadcastTrustPolicy.PACKAGE_BLUETOOTH,
+            ),
+        )
+    }
 }

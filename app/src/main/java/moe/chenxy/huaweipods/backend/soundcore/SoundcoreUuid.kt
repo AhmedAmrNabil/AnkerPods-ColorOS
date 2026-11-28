@@ -12,14 +12,22 @@ object SoundcoreUuid {
     }
 
     fun selectRfcommUuid(device: BluetoothDevice): UUID {
+        return selectCandidateUuids(device).first()
+    }
+
+    fun selectCandidateUuids(device: BluetoothDevice): List<UUID> {
+        val candidates = ArrayList<UUID>(3)
         val uuids = runCatching { device.uuids }.getOrNull()
         if (uuids != null) {
             for (parcelUuid in uuids) {
-                if (isVendorUuid(parcelUuid.uuid)) {
-                    return parcelUuid.uuid
+                if (isVendorUuid(parcelUuid.uuid) && parcelUuid.uuid !in candidates) {
+                    candidates.add(parcelUuid.uuid)
                 }
             }
         }
-        return STANDARD_RFCOMM_UUID
+        if (STANDARD_RFCOMM_UUID !in candidates) {
+            candidates.add(STANDARD_RFCOMM_UUID)
+        }
+        return candidates
     }
 }

@@ -22,7 +22,12 @@ import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
+import android.content.BroadcastReceiver
+import android.content.Context
+import android.content.Intent
+import android.content.IntentFilter
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableFloatStateOf
@@ -55,8 +60,10 @@ import moe.chenxy.huaweipods.pods.supportsDiscreteAncLevels
 import moe.chenxy.huaweipods.pods.supportsSoundcoreAnc
 import moe.chenxy.huaweipods.pods.supportsTransparency
 import moe.chenxy.huaweipods.pods.defaultTransparencySubMode
-import moe.chenxy.huaweipods.backend.soundcore.SoundcoreBackend
-import moe.chenxy.huaweipods.backend.soundcore.SoundcoreStateManager
+import moe.chenxy.huaweipods.broadcast.HuaweiPodsBroadcastTrustPolicy
+import moe.chenxy.huaweipods.utils.miuiStrongToast.data.HuaweiPodsAction
+import moe.chenxy.huaweipods.utils.miuiStrongToast.data.sendIdentitySharingBroadcast
+import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.draw.scale
 import top.yukonga.miuix.kmp.basic.Card
@@ -273,6 +280,51 @@ private fun SoundcoreNoiseControlSection(
     var sliderFloat by remember {
         mutableFloatStateOf((huaweiAncLevel.takeIf { it in 1..maxManualLevel } ?: maxManualLevel).toFloat())
     }
+    var envDetection by remember { mutableStateOf(false) }
+    var transMode by remember { mutableIntStateOf(0) }
+    val context = LocalContext.current
+
+    DisposableEffect(Unit) {
+        val receiverContext = context.applicationContext ?: context
+        val receiver = object : BroadcastReceiver() {
+            override fun onReceive(ctx: Context?, intent: Intent?) {
+                val received = intent ?: return
+                if (!HuaweiPodsAction.matches(received.action, HuaweiPodsAction.ACTION_SOUNDCORE_AUDIO_SETTINGS_CHANGED)) {
+                    return
+                }
+                val sender = runCatching { sentFromPackage }.getOrNull()
+                if (!HuaweiPodsBroadcastTrustPolicy.shouldAcceptBroadcast(received.action, sender)) {
+                    return
+                }
+                if (received.hasExtra(HuaweiPodsAction.EXTRA_SOUNDCORE_ENVIRONMENT_DETECTION)) {
+                    envDetection = received.getBooleanExtra(
+                        HuaweiPodsAction.EXTRA_SOUNDCORE_ENVIRONMENT_DETECTION,
+                        envDetection,
+                    )
+                }
+                if (received.hasExtra(HuaweiPodsAction.EXTRA_SOUNDCORE_TRANSPARENCY_MODE)) {
+                    transMode = received.getIntExtra(
+                        HuaweiPodsAction.EXTRA_SOUNDCORE_TRANSPARENCY_MODE,
+                        transMode,
+                    )
+                }
+            }
+        }
+        receiverContext.registerReceiver(
+            receiver,
+            IntentFilter(HuaweiPodsAction.ACTION_SOUNDCORE_AUDIO_SETTINGS_CHANGED),
+            Context.RECEIVER_EXPORTED,
+        )
+        receiverContext.sendIdentitySharingBroadcast(
+            Intent(HuaweiPodsAction.ACTION_SOUNDCORE_AUDIO_SETTINGS_REFRESH).apply {
+                setPackage("com.android.bluetooth")
+                addFlags(Intent.FLAG_RECEIVER_FOREGROUND)
+            },
+        )
+        onDispose {
+            runCatching { receiverContext.unregisterReceiver(receiver) }
+        }
+    }
 
     LaunchedEffect(huaweiAncLevel) {
         if (huaweiAncLevel in 1..maxManualLevel) {
@@ -417,7 +469,6 @@ private fun SoundcoreNoiseControlSection(
                         )
                     }
                 } else if (isAdaptiveSelected) {
-                    var envDetection by remember { mutableStateOf(SoundcoreStateManager.environmentDetection) }
                     SwitchPreference(
                         title = stringResource(R.string.soundcore_environment_detection),
                         summary = stringResource(R.string.soundcore_environment_detection_summary),
@@ -430,11 +481,16 @@ private fun SoundcoreNoiseControlSection(
                         ),
                         onCheckedChange = { target ->
                             envDetection = target
-                            SoundcoreBackend.setEnvironmentDetection(target)
+                            (context.applicationContext ?: context).sendIdentitySharingBroadcast(
+                                Intent(HuaweiPodsAction.ACTION_SOUNDCORE_ENVIRONMENT_DETECTION_SET).apply {
+                                    setPackage("com.android.bluetooth")
+                                    putExtra(HuaweiPodsAction.EXTRA_SOUNDCORE_ENVIRONMENT_DETECTION, target)
+                                    addFlags(Intent.FLAG_RECEIVER_FOREGROUND)
+                                },
+                            )
                         },
                     )
                 } else if (isTransparencySelected) {
-                    var transMode by remember { mutableStateOf(SoundcoreStateManager.transparencyMode) }
                     val isFull = transMode == 0
                     val isVocal = transMode == 1
                     val transVerticalPadding = if (isPopup) (if (compact) 10.dp else 12.dp) else 0.dp
@@ -451,7 +507,13 @@ private fun SoundcoreNoiseControlSection(
                             ),
                             onClick = {
                                 transMode = 0
-                                SoundcoreBackend.setTransparencyMode(0)
+                                (context.applicationContext ?: context).sendIdentitySharingBroadcast(
+                                    Intent(HuaweiPodsAction.ACTION_SOUNDCORE_TRANSPARENCY_MODE_SET).apply {
+                                        setPackage("com.android.bluetooth")
+                                        putExtra(HuaweiPodsAction.EXTRA_SOUNDCORE_TRANSPARENCY_MODE, 0)
+                                        addFlags(Intent.FLAG_RECEIVER_FOREGROUND)
+                                    },
+                                )
                             },
                         )
                         HorizontalDivider(
@@ -466,7 +528,13 @@ private fun SoundcoreNoiseControlSection(
                             ),
                             onClick = {
                                 transMode = 1
-                                SoundcoreBackend.setTransparencyMode(1)
+                                (context.applicationContext ?: context).sendIdentitySharingBroadcast(
+                                    Intent(HuaweiPodsAction.ACTION_SOUNDCORE_TRANSPARENCY_MODE_SET).apply {
+                                        setPackage("com.android.bluetooth")
+                                        putExtra(HuaweiPodsAction.EXTRA_SOUNDCORE_TRANSPARENCY_MODE, 1)
+                                        addFlags(Intent.FLAG_RECEIVER_FOREGROUND)
+                                    },
+                                )
                             },
                         )
                     }

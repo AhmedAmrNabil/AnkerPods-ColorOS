@@ -12,6 +12,7 @@ import androidx.annotation.RequiresApi
 import moe.chenxy.huaweipods.R
 import moe.chenxy.huaweipods.backend.soundcore.SoundcoreBackend
 import moe.chenxy.huaweipods.pods.NoiseControlMode
+import moe.chenxy.huaweipods.pods.isKnown
 import moe.chenxy.huaweipods.utils.miuiStrongToast.data.BatteryParams
 import moe.chenxy.huaweipods.utils.miuiStrongToast.data.HuaweiPodsAction
 import moe.chenxy.huaweipods.utils.miuiStrongToast.data.addHuaweiPodsAction
@@ -119,22 +120,22 @@ class SoundcoreTileService : TileService() {
             return
         }
 
-        // Cycle mode
-        val nextMode = when (currentMode) {
-            NoiseControlMode.OFF -> NoiseControlMode.NOISE_CANCELLATION
-            NoiseControlMode.NOISE_CANCELLATION -> NoiseControlMode.TRANSPARENCY
-            NoiseControlMode.TRANSPARENCY -> NoiseControlMode.OFF
-            else -> NoiseControlMode.NOISE_CANCELLATION
+        // Broadcast to backend (send only one command to avoid cycling twice)
+        val broadcastAction = if (currentMode.isKnown()) {
+            val nextMode = when (currentMode) {
+                NoiseControlMode.OFF -> NoiseControlMode.NOISE_CANCELLATION
+                NoiseControlMode.NOISE_CANCELLATION -> NoiseControlMode.TRANSPARENCY
+                NoiseControlMode.TRANSPARENCY -> NoiseControlMode.OFF
+                else -> NoiseControlMode.NOISE_CANCELLATION
+            }
+            currentMode = nextMode
+            Intent(HuaweiPodsAction.ACTION_ANC_SELECT).apply {
+                putExtra("status", nextMode.broadcastStatus)
+            }
+        } else {
+            Intent(HuaweiPodsAction.ACTION_CYCLE_ANC)
         }
-        currentMode = nextMode
-
-        // Broadcast to backend
-        sendIdentitySharingBroadcast(Intent(HuaweiPodsAction.ACTION_ANC_SELECT).apply {
-            setPackage("com.android.bluetooth")
-            putExtra("status", nextMode.broadcastStatus)
-            addFlags(Intent.FLAG_RECEIVER_FOREGROUND)
-        })
-        sendIdentitySharingBroadcast(Intent(HuaweiPodsAction.ACTION_CYCLE_ANC).apply {
+        sendIdentitySharingBroadcast(broadcastAction.apply {
             setPackage("com.android.bluetooth")
             addFlags(Intent.FLAG_RECEIVER_FOREGROUND)
         })

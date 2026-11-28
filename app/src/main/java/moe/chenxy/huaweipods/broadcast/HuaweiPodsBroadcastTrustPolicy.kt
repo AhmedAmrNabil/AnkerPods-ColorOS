@@ -62,6 +62,10 @@ object HuaweiPodsBroadcastTrustPolicy {
         HuaweiPodsAction.ACTION_FREECLIP_CONTROL_STATE,
     )
 
+    private val systemUiEarphoneStateActions = myDevicesStateActions + setOf(
+        HuaweiPodsAction.ACTION_SOUNDCORE_SURROUND_CHANGED,
+    )
+
     /** 判断是否为合法的控制类广播发送者 */
     fun isTrustedAppControlSender(packageName: String?): Boolean =
         packageName != null && packageName in trustedAppControlSenders
@@ -77,6 +81,11 @@ object HuaweiPodsBroadcastTrustPolicy {
     /** 我的设备只消费声明过的蓝牙状态，不接受控制动作或其他宿主伪造的状态。 */
     fun shouldAcceptMyDevicesStateBroadcast(action: String?, senderPackage: String?): Boolean =
         HuaweiPodsAction.canonical(action) in myDevicesStateActions &&
+            isTrustedBluetoothStateSender(senderPackage)
+
+    /** SystemUI 音量详情面板消费蓝牙后端广播的耳机 ANC 与 3D 环绕状态。 */
+    fun shouldAcceptSystemUiEarphoneStateBroadcast(action: String?, senderPackage: String?): Boolean =
+        HuaweiPodsAction.canonical(action) in systemUiEarphoneStateActions &&
             isTrustedBluetoothStateSender(senderPackage)
 
     /** 蓝牙设置消费蓝牙进程或应用后端广播的耳机状态。 */
@@ -114,6 +123,14 @@ object HuaweiPodsBroadcastTrustPolicy {
             HuaweiPodsAction.ACTION_SOUNDCORE_BUTTON_SET,
             HuaweiPodsAction.ACTION_SOUNDCORE_BUTTON_RESET,
             HuaweiPodsAction.ACTION_SOUNDCORE_BUTTON_REFRESH,
+            HuaweiPodsAction.ACTION_SOUNDCORE_LDAC_SET,
+            HuaweiPodsAction.ACTION_SOUNDCORE_LDAC_REFRESH,
+            HuaweiPodsAction.ACTION_SOUNDCORE_SURROUND_SET,
+            HuaweiPodsAction.ACTION_SOUNDCORE_SURROUND_REFRESH,
+            HuaweiPodsAction.ACTION_SOUNDCORE_AUDIO_SETTINGS_REFRESH,
+            HuaweiPodsAction.ACTION_SOUNDCORE_ENVIRONMENT_DETECTION_SET,
+            HuaweiPodsAction.ACTION_SOUNDCORE_TRANSPARENCY_MODE_SET,
+            HuaweiPodsAction.ACTION_SOUNDCORE_WIND_NOISE_SET,
             HuaweiPodsAction.ACTION_HUAWEI_GESTURE_SET,
             HuaweiPodsAction.ACTION_HUAWEI_GESTURE_REFRESH,
             HuaweiPodsAction.ACTION_FREECLIP2_AUDIO_SET,
@@ -143,6 +160,9 @@ object HuaweiPodsBroadcastTrustPolicy {
             HuaweiPodsAction.ACTION_HUAWEI_LOW_LATENCY_CHANGED,
             HuaweiPodsAction.ACTION_HUAWEI_WEAR_DETECTION_CHANGED,
             HuaweiPodsAction.ACTION_SOUNDCORE_BUTTON_CHANGED,
+            HuaweiPodsAction.ACTION_SOUNDCORE_LDAC_CHANGED,
+            HuaweiPodsAction.ACTION_SOUNDCORE_SURROUND_CHANGED,
+            HuaweiPodsAction.ACTION_SOUNDCORE_AUDIO_SETTINGS_CHANGED,
             HuaweiPodsAction.ACTION_HUAWEI_GESTURE_CHANGED,
             HuaweiPodsAction.ACTION_FREECLIP2_AUDIO_CHANGED,
             HuaweiPodsAction.ACTION_HUAWEI_EQUALIZER_CHANGED,

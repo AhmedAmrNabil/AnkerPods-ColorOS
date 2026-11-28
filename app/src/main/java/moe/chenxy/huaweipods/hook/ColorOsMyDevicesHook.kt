@@ -86,6 +86,9 @@ object ColorOsMyDevicesHook : HookContext() {
     private val preferenceRows = WeakHashMap<Any, ColorOsHeadsetRow>()
     private val hostRows = WeakHashMap<View, HostRowSnapshot>()
     private val latestBatteries = ConcurrentHashMap<String, BatteryParams>()
+    private val recentBatteries = ConcurrentHashMap<String, BatteryParams>()
+    private val lastBatteryUpdatedAtMs = ConcurrentHashMap<String, Long>()
+    private val lastBatteryEventElapsed = ConcurrentHashMap<String, Long>()
     private val latestSummaries = ConcurrentHashMap<String, String>()
     private val latestAncModes = ConcurrentHashMap<String, NoiseControlMode>()
     private val latestAncAdaptive = ConcurrentHashMap<String, Boolean>()
@@ -215,14 +218,19 @@ object ColorOsMyDevicesHook : HookContext() {
         runCatching { context.sendIdentitySharingBroadcast(Intent(intent).apply { setPackage(BLUETOOTH_PACKAGE) }) }
     }
 
+    private fun effectiveConnectedBattery(address: String): BatteryParams? {
+        val upper = address.uppercase()
+        return latestBatteries[upper] ?: recentBatteries[upper]
+    }
+
     private fun resolveBatteryArray(address: String): IntArray? {
         if (!isSupportedAddress(address)) return null
         val dev = bluetoothDevice(address)
         if (!isDeviceConnected(dev)) return null
-        val battery = latestBatteries[address.uppercase()] ?: return null
+        val battery = effectiveConnectedBattery(address) ?: return null
         val info = colorOsTwsBatteryInfo(battery)
         if (info[2] <= 0 || info[5] == COLOR_OS_CHARGE_DISCONNECTED) {
-            val prevCase = battery.case ?: latestBatteries[address.uppercase()]?.case
+            val prevCase = battery.case
             info[2] = if (prevCase != null && prevCase.isConnected && prevCase.battery > 0) prevCase.battery else 100
             info[5] = if (prevCase?.isCharging == true) COLOR_OS_CHARGE_CHARGING else COLOR_OS_CHARGE_NOT_CHARGING
         }
@@ -606,13 +614,12 @@ object ColorOsMyDevicesHook : HookContext() {
                 val device = extractDevice(instance)
                 if (device != null && isSupportedDevice(device)) {
                     if (!isDeviceConnected(device)) return@hookBefore
-                    val battery = latestBatteries[device.address.uppercase()] ?: return@hookBefore
-                    val info = colorOsTwsBatteryInfo(battery)
-                    if (info[2] <= 0 || info[5] == COLOR_OS_CHARGE_DISCONNECTED) {
-                        info[2] = 100
-                        info[5] = COLOR_OS_CHARGE_NOT_CHARGING
+                    val info = resolveBatteryArray(device.address)
+                    if (info != null) {
+                        result = info
+                    } else {
+                        statusReceiverContext?.let { requestCurrentStatus(it) }
                     }
-                    result = info
                 }
             }
         }.onFailure { Log.w(TAG, "OplusBluetoothDevice.getBatteryInfo hook unavailable", it) }
@@ -858,16 +865,21 @@ object ColorOsMyDevicesHook : HookContext() {
         suppress: () -> Unit,
     ) {
         if (dev == null || iArr == null || !isSupportedDevice(dev)) return
+        val upper = dev.address.uppercase()
         if (!isDeviceConnected(dev)) {
-            latestBatteries.remove(dev.address.uppercase())
+            val lastUpdatedAt = lastBatteryUpdatedAtMs[upper] ?: 0L
+            if (SystemClock.elapsedRealtime() - lastUpdatedAt > 2_000L) {
+                latestBatteries.remove(upper)
+            }
             return
         }
-        val isAllInvalid = iArr.isEmpty() || (iArr[0] == -1 && iArr[1] == -1)
+        val isAllInvalid = iArr.size < 2 || (iArr[0] <= 0 && iArr[1] <= 0)
         if (isAllInvalid) {
-            val battery = latestBatteries[dev.address.uppercase()]
-            if (battery != null) {
-                proceed(dev, patchBatteryArray(dev, colorOsTwsBatteryInfo(battery)))
+            val fallback = resolveBatteryArray(upper)
+            if (fallback != null) {
+                proceed(dev, fallback)
             } else {
+                statusReceiverContext?.let { requestCurrentStatus(it) }
                 suppress()
             }
             return
@@ -965,7 +977,7 @@ object ColorOsMyDevicesHook : HookContext() {
             return iArr
         }
         val upper = dev.address.uppercase()
-        val battery = latestBatteries[upper] ?: return iArr
+        val battery = effectiveConnectedBattery(dev.address) ?: return iArr
         val prevCase = battery.case
         val patched = iArr.clone()
         if (patched.size >= 6) {
@@ -1749,6 +1761,29 @@ object ColorOsMyDevicesHook : HookContext() {
                     return
                 }
                 when (action) {
+                    HuaweiPodsAction.ACTION_PODS_CONNECTED -> {
+                        val address = received.getStringExtra("address")?.uppercase()
+                        if (address != null && latestBatteries[address] == null) {
+                            recentBatteries[address]?.let { cached ->
+                                latestBatteries[address] = cached
+                                lastBatteryUpdatedAtMs[address] = SystemClock.elapsedRealtime()
+                                notifyAirpodsBattery(address, cached)
+                                ColorOsPodBatteryStore.put(
+                                    ColorOsPodBattery(
+                                        address = address,
+                                        left = cached.left?.battery ?: 0,
+                                        leftConnected = cached.left?.isConnected == true,
+                                        right = cached.right?.battery ?: 0,
+                                        rightConnected = cached.right?.isConnected == true,
+                                        case = cached.case?.battery ?: 0,
+                                        caseConnected = cached.case?.isConnected == true,
+                                        name = received.getStringExtra("device_name"),
+                                    ),
+                                )
+                            }
+                        }
+                        return
+                    }
                     HuaweiPodsAction.ACTION_PODS_DISCONNECTED,
                     BluetoothDevice.ACTION_ACL_DISCONNECTED -> {
                         val address = received.getStringExtra("address")
@@ -1756,7 +1791,23 @@ object ColorOsMyDevicesHook : HookContext() {
                                 ?: received.getParcelableExtra(BluetoothDevice.EXTRA_DEVICE, BluetoothDevice::class.java))?.address
                         if (address != null) {
                             val upper = address.uppercase()
+                            val eventElapsed = received.getLongExtra(HuaweiPodsAction.EXTRA_EVENT_ELAPSED_REALTIME, 0L)
+                            val lastBatteryElapsed = lastBatteryEventElapsed[upper] ?: 0L
+                            if (action == HuaweiPodsAction.ACTION_PODS_DISCONNECTED &&
+                                eventElapsed > 0L && lastBatteryElapsed > eventElapsed
+                            ) {
+                                Log.d(TAG, "Ignoring stale ACTION_PODS_DISCONNECTED for $upper")
+                                return
+                            }
+                            if (action == BluetoothDevice.ACTION_ACL_DISCONNECTED) {
+                                val dev = bluetoothDevice(upper)
+                                if (dev != null && isDeviceConnected(dev)) {
+                                    Log.d(TAG, "Ignoring ACL_DISCONNECTED while $upper is already connected")
+                                    return
+                                }
+                            }
                             latestBatteries.remove(upper)
+                            lastBatteryUpdatedAtMs.remove(upper)
                             latestSummaries.remove(upper)
                             latestAncModes.remove(upper)
                             latestLowLatency.remove(upper)
@@ -1792,6 +1843,10 @@ object ColorOsMyDevicesHook : HookContext() {
                     return
                 }
                 val address = received.getStringExtra("address")?.uppercase() ?: return
+                val eventElapsed = received.getLongExtra(HuaweiPodsAction.EXTRA_EVENT_ELAPSED_REALTIME, 0L)
+                if (eventElapsed > 0L) {
+                    lastBatteryEventElapsed[address] = maxOf(lastBatteryEventElapsed[address] ?: 0L, eventElapsed)
+                }
                 val left = received.getIntExtra("left_battery", -1)
                 val leftConn = received.getBooleanExtra("left_connected", false)
                 val leftChg = received.getBooleanExtra("left_charging", false)
@@ -1807,7 +1862,7 @@ object ColorOsMyDevicesHook : HookContext() {
                 if (!leftConn && !rightConn && !caseConn) return
                 if (left < 0 && right < 0) return
 
-                val existingCase = latestBatteries[address]?.case
+                val existingCase = latestBatteries[address]?.case ?: recentBatteries[address]?.case
                 val effectiveCase = if (case in 1..100) {
                     PodParams(battery = case, isConnected = true, isCharging = caseChg)
                 } else if (existingCase != null && existingCase.battery > 0) {
@@ -1825,6 +1880,8 @@ object ColorOsMyDevicesHook : HookContext() {
                     case = effectiveCase,
                 )
                 latestBatteries[address] = batteryParams
+                recentBatteries[address] = batteryParams
+                lastBatteryUpdatedAtMs[address] = SystemClock.elapsedRealtime()
                 notifyAirpodsBattery(address, batteryParams)
 
                 ColorOsPodBatteryStore.put(
@@ -1857,6 +1914,7 @@ object ColorOsMyDevicesHook : HookContext() {
             appContext.registerReceiver(
                 receiver,
                 IntentFilter().apply {
+                    addHuaweiPodsAction(HuaweiPodsAction.ACTION_PODS_CONNECTED)
                     addHuaweiPodsAction(HuaweiPodsAction.ACTION_PODS_BATTERY_CHANGED)
                     addHuaweiPodsAction(HuaweiPodsAction.ACTION_PODS_ANC_CHANGED)
                     addHuaweiPodsAction(HuaweiPodsAction.ACTION_PODS_DISCONNECTED)
